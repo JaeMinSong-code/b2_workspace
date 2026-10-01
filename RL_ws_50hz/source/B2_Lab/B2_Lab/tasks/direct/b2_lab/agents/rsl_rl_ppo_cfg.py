@@ -11,7 +11,7 @@ class B2LabFlatPPORunnerCfg(RslRlOnPolicyRunnerCfg):
     max_iterations: int = 100000
     save_interval: int = 50
     empirical_normalization: bool = False
-    num_cost: int = 5
+    num_cost: int = 6
     clip_actions: float = 10.0
     history_length: int = 10.0
 

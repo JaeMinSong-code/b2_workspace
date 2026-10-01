@@ -5,8 +5,7 @@
 
 """Implementation of different RL agents."""
 
-# from .ppo_cnet import PPO
-from .ppo_historyencoder import PPO
-# from .ppo_cnet import PPO
+# from .ppo_historyencoder import PPO
+from .ppo_cnet import PPO
 
 __all__ = ["PPO"]

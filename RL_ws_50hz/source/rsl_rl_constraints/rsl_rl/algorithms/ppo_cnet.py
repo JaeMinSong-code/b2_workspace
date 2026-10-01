@@ -60,8 +60,8 @@ class PPO:
         base_thresholds = torch.ones(num_cost) * 0.01  # Default threshold
         base_thresholds[1] = 0.01
         # Active cost order: c1com_height, c2dof_pos, c3dof_vel,
-        # c5gait_pattern, c6undesired_contact
-        base_thresholds[3] = 0.15
+        # c4target_slew, c5gait_pattern, c6undesired_contact
+        base_thresholds[4] = 0.15
 
         self.con_thresholds = (base_thresholds / (1.0 - gamma)).to(device)  # Pre-normalize
 
@@ -185,14 +185,19 @@ class PPO:
 
         self.transition.dones = dones
         if "time_outs" in infos:
+            # 보상: timeout에서만 bootstrap. 죽음(early terminate)은 진짜 종료라 truncate →
+            #       오래 살수록 alive 등 보상이 더 쌓여 '생존' 유인이 유지됨.
             self.transition.rewards += self.gamma * torch.squeeze(
                 self.transition.reward_values
                 * infos["time_outs"].unsqueeze(1).to(self.device),
                 1,
             )
+            # 비용: timeout뿐 아니라 '죽음'을 포함한 모든 종료(dones)에서 bootstrap.
+            #       죽으면 미래 cost가 잘려 cost_advantage가 음수→'-con_coeff×음수=양수'로 자살이
+            #       constraint 레버리지(×10)만큼 유리해지는 걸 차단(죽어도 제약을 회피 못 하게 함).
+            dones_mask = self.transition.dones.float().unsqueeze(1).to(self.device)
             self.transition.costs += self.gamma * torch.squeeze(
-                self.transition.cost_values
-                * infos["time_outs"].unsqueeze(1).to(self.device),
+                self.transition.cost_values * dones_mask,
                 1,
             )
 

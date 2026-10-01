@@ -144,10 +144,18 @@ class EventCfg:
 class B2LabFlatEnvCfg(DirectRLEnvCfg):
 
     # env
-    episode_length_s = 100.0
+    episode_length_s = 30.0
     decimation = 4
     action_scale = 0.25
     hip_roll_action_scale_factor = 0.5
+    # 실제 관절속도 constraint의 역할별 안전 한계 [rad/s].
+    # actuator nominal limit(hip/thigh/calf=23/23/14)은 변경하지 않는다.
+    hip_joint_vel_limit = 10.0
+    thigh_joint_vel_limit = 17.0
+    calf_joint_vel_limit = 10.0
+    # 정책이 요청한 목표각 변화율은 90%부터 cost, 실제 적용값은 100%에서 hard clamp.
+    target_slew_rate_limit = 50.0       # [rad/s]
+    target_slew_cost_ratio = 0.9
     action_space = 12          # B2 : 12-DOF
     observation_space = 49     # = num_proprio (B2)
     state_space = 0
@@ -176,8 +184,8 @@ class B2LabFlatEnvCfg(DirectRLEnvCfg):
     num_priv_encoder_latent = 32
     num_height_encoder_latent = 96
     num_critic_obs = num_proprio + num_vel_latent + num_privileged_obs + num_scandots
-    # num_actor_obs = num_proprio + num_vel_latent + num_cenet_latent
-    num_actor_obs = num_proprio + num_vel_latent + num_priv_encoder_latent
+    num_actor_obs = num_proprio + num_vel_latent + num_cenet_latent
+    # num_actor_obs = num_proprio + num_vel_latent + num_priv_encoder_latent
     # target_height : B2 standing CoM height
     target_height = 0.55
 
@@ -194,37 +202,38 @@ class B2LabFlatEnvCfg(DirectRLEnvCfg):
         ),
     )
 
-    terrain = TerrainImporterCfg(
-        prim_path="/World/ground",
-        terrain_type="plane",
-        collision_group=-1,
-        physics_material=sim_utils.RigidBodyMaterialCfg(
-            friction_combine_mode="multiply",
-            restitution_combine_mode="multiply",
-            static_friction=1.0,
-            dynamic_friction=1.0,
-            restitution=0.0,
-        ),
-        debug_vis=False,
-    )
-
     # terrain = TerrainImporterCfg(
     #     prim_path="/World/ground",
-    #     terrain_type="generator",
-    #     terrain_generator=CURRICULUM_TERRAINS_CFG,
-    #     # use_terrain_origins=True,
-    #     max_init_terrain_level=1,   # ✅ 처음엔 row 0~1까지만 스폰 (쉬운 구간)
-    #     # env_spacing은 use_terrain_origins=True면 보통 불필요
+    #     terrain_type="plane",
+    #     collision_group=-1,
     #     physics_material=sim_utils.RigidBodyMaterialCfg(
     #         friction_combine_mode="multiply",
     #         restitution_combine_mode="multiply",
     #         static_friction=1.0,
     #         dynamic_friction=1.0,
+    #         restitution=0.0,
     #     ),
     #     debug_vis=False,
     # )
+
+    terrain = TerrainImporterCfg(
+        prim_path="/World/ground",
+        terrain_type="generator",
+        terrain_generator=CURRICULUM_TERRAINS_CFG,
+        # use_terrain_origins=True,
+        max_init_terrain_level=3,   # ✅ 처음엔 row 0~1까지만 스폰 (쉬운 구간)
+        # env_spacing은 use_terrain_origins=True면 보통 불필요
+        physics_material=sim_utils.RigidBodyMaterialCfg(
+            friction_combine_mode="multiply",
+            restitution_combine_mode="multiply",
+            static_friction=1.0,
+            dynamic_friction=1.0,
+        ),
+        debug_vis=False,
+    )
+
     # terrain curriculum on/off. plane 지형이면 반드시 False, generator+curriculum 지형이면 True.
-    terrain_curriculum = False
+    terrain_curriculum = True
 
     # scene
     scene: InteractiveSceneCfg = InteractiveSceneCfg(num_envs=4096, env_spacing=4.0, replicate_physics=True)
@@ -246,7 +255,7 @@ class B2LabFlatEnvCfg(DirectRLEnvCfg):
     height_scanner = RayCasterCfg(
         prim_path="/World/envs/env_.*/Robot/base_link",
         ray_alignment='yaw',
-        pattern_cfg=patterns.GridPatternCfg(resolution=0.1, size=[1.0, 1.0]),
+        pattern_cfg=patterns.GridPatternCfg(resolution=0.2, size=[2.0, 2.0]),
         mesh_prim_paths=["/World/ground"],
     )
 
@@ -296,47 +305,25 @@ class B2LabFlatEnvCfg(DirectRLEnvCfg):
 
     class rewards:
         class scales:
-            # 이전 45 kg 로봇 포팅 설정 (비교용으로 보존)
-            # tracking_lin_vel = 4.0
-            # tracking_foot_pos = 4.0
-            # tracking_lin_vel_LPF = 4.0  # 함수/LPF버퍼 삭제됨 — 다시 쓰려면 복구 필요
-            # base_height = -5.0
-            # tracking_ang_vel = 2.0
-            # penalty_ang_vel = -0.5
-            # lin_vel_z = -2.0
-            # ang_vel_xy = -5.0
-            # orientation = -25.0
-            # torques = -2.5e-4
-            # dof_acc = -2.5e-6
-            # dof_vel = -1e-3
-            # action_rate = -0.1
-            # action_smoothness_1 = -0.1
-            # action_smoothness_2 = -0.1
-            # joint_deviation_from_default = -0.1
-            # contact_vel = -2.5
-            # stand_still = -5.0
-            # no_slip_vel = -1.0
-
             # unitree_rl_lab B2 기본 보행 설정
             # tracking_lin_vel = 5.0
             # tracking_ang_vel = 3.0
             tracking_lin_vel = 10.0
             tracking_ang_vel = 5.0
-            base_height = -50.0
+            alive = 5.0   # 생존 보너스: 일부러 넘어져 종료하는 suicide 방지. tracking 최대(10)보다 작게 유지(farming 방지). 치팅 지속 시 상향
+            base_height = -10.0
             lin_vel_z = -6.0
             ang_vel_xy = -50.0  # ang_vel_xy = -10.0
-            # roll_orientation = -50.0
-            orientation = -50.0
+            # orientation = -50.0   # (구) pitch+roll 둘 다 지면법선 기준. 아래로 분리:
+            pitch_orientation = -10.0  # pitch만 지면과 평행(경사면 앞뒤 숙임 허용)
+            roll_orientation = -10.0   # roll만 절대(중력) 수평 유지
             torques = -1.0e-5
             dof_acc = -2.5e-7
             dof_vel = -1.0e-7
             action_rate = -0.01
             joint_deviation_from_default = -0.7
-            # no_slip_vel = -1.5
-
-            # 기본 보행을 먼저 학습하기 위해 중복/커스텀 shaping은 비활성화
-            penalty_ang_vel = 0.0
-            action_smoothness_1 = 0.0
+            # penalty_ang_vel = 0.0
+            action_smoothness_1 = -0.01
             action_smoothness_2 = -0.1
             contact_vel = -10.0
             swing_horizontal = -10.0
@@ -344,7 +331,7 @@ class B2LabFlatEnvCfg(DirectRLEnvCfg):
             penalty_swing_foot_xy_vel = -10
 
         # 이전 값: tracking_sigma = 0.15
-        tracking_sigma = 0.25  # B2 reference std=sqrt(0.25)와 동일한 exp 분모
+        tracking_sigma = 0.15  # B2 reference std=sqrt(0.25)와 동일한 exp 분모
         sigma_rew_neg = 0.02
         reward_container_name = "B2quadReward"
         kappa_gait_probs = 0.07
@@ -356,9 +343,10 @@ class B2LabFlatEnvCfg(DirectRLEnvCfg):
             c1com_height = 1.0        # 0
             c2dof_pos = 1.0           # 1
             c3dof_vel = 1.0           # 2
+            c4target_slew = 1.0       # 3
             # c4foot_clearance = 1.0
-            c5gait_pattern = 1.0      # 3
-            c6undesired_contact = 1.0  # 4
+            c5gait_pattern = 1.0      # 4
+            c6undesired_contact = 1.0  # 5
 
     class commands:
         num_commands = 3  # default: lin_vel_x, lin_vel_y, ang_vel_yaw, heading (in heading mode ang_vel_yaw is recomputed from heading error)
@@ -369,7 +357,8 @@ class B2LabFlatEnvCfg(DirectRLEnvCfg):
         zero_command_threshold = 0.05
 
         class ranges:
-            lin_vel_x = [-1.0, 1.0]  # min max [m/s]
-            lin_vel_y = [-1.0, 1.0]   # min max [m/s]
-            ang_vel_yaw = [-1.0, 1.0]    # min max [rad/s]
+            lin_vel_x = [-0.5, 0.5]  # min max [m/s]
+            lin_vel_y = [-0.3, 0.3]   # min max [m/s]
+            ang_vel_yaw = [-0.5, 0.5]    # min max [rad/s]
+
             heading = [-3.14, 3.14]    # min max [rad/s] # heading 모드용으로 넓게 설정

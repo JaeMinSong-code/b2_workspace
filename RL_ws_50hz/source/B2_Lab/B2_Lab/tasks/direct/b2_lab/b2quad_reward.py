@@ -1,5 +1,7 @@
 import torch
 
+from isaaclab.utils.math import quat_apply_inverse
+
 class B2quadReward:
     def __init__(self, env):
         self.env = env
@@ -9,6 +11,12 @@ class B2quadReward:
 
     # ------------ reward functions ----------------
 
+    def _reward_alive(self):
+        # 생존 보너스: 살아있는 매 스텝 +1. 죽으면(early terminate) 이 누적이 끊겨 return이 낮아지므로
+        # "음의 보상을 피하려고 일부러 넘어져 종료하는" suicide reward-hacking을 억제한다.
+        # (tracking 최대 보상보다 작게 유지해 '가만히 서서 보너스만 farming'은 못 하게 함 — 움직여야 이득)
+        return torch.ones(self.env.num_envs, device=self.env.device)
+
     def _reward_lin_vel_z(self):
         # Penalize z axis base linear velocity
         return torch.square(self.env._robot.data.root_lin_vel_b[:, 2])
@@ -17,13 +25,63 @@ class B2quadReward:
         # Penalize xy axes base angular velocity
         return torch.sum(torch.square(self.env._robot.data.root_ang_vel_b[:, :2]), dim=1)
 
+    def _estimate_terrain_normal_w(self):
+        """height scanner ray hit들로 국부 지면 평면을 least-squares fitting → 위쪽 법선(world) 추정.
+        평면식: z = a*dx + b*dy + c  (dx,dy는 base 중심 기준, yaw 정렬이므로 발의 스윙/들뜸 영향 없음)
+        miss ray(inf)는 가중치 0으로 제외."""
+        hits = self.env._height_scanner.data.ray_hits_w            # [N, R, 3], miss = inf
+        valid = torch.isfinite(hits).all(dim=-1)                   # [N, R]
+        w = valid.float()
+
+        # base 중심으로 정렬 → 잘 조건화된 fitting (dx,dy ∈ [-0.5, 0.5] m)
+        base_xy = self.env._robot.data.root_pos_w[:, :2].unsqueeze(1)  # [N, 1, 2]
+        dx = hits[..., 0] - base_xy[..., 0]
+        dy = hits[..., 1] - base_xy[..., 1]
+        z = hits[..., 2]
+
+        # weighted least squares
+        S = w.sum(dim=-1)
+        Sxx = (w * dx * dx).sum(dim=-1)
+        Syy = (w * dy * dy).sum(dim=-1)
+        Sxy = (w * dx * dy).sum(dim=-1)
+        Sxz = (w * dx * z).sum(dim=-1)
+        Syz = (w * dy * z).sum(dim=-1)
+
+        denom = Sxx * Syy - Sxy * Sxy
+        ok = (S > 2.0) & (denom.abs() > 1e-8)
+        a = torch.where(ok, (Sxz * Syy - Syz * Sxy) / denom, torch.zeros_like(denom))
+        b = torch.where(ok, (Syz * Sxx - Sxz * Sxy) / denom, torch.zeros_like(denom))
+
+        # 급경사/절벽 엣지에서 발산 방지: slope clamp (tan 35° ≈ 0.7)
+        slope = torch.sqrt(a * a + b * b)
+        scale = torch.clamp(0.7 / (slope + 1e-6), max=1.0)
+        a = a * scale
+        b = b * scale
+
+        n_w = torch.stack([-a, -b, torch.ones_like(a)], dim=-1)
+        return n_w / torch.norm(n_w, dim=-1, keepdim=True)
+
     def _reward_orientation(self):
-        # Penalize non flat base orientation
+        # 지면과 몸통 평행 유지: 몸통 z축이 국부 지면 법선과 어긋난 roll/pitch만 패널티.
+        # 평지에서는 기존 수평 유지와 동일, 경사면에서는 지면에 평행하게 숙이도록 완화.
+        n_w = self._estimate_terrain_normal_w()
+        n_b = quat_apply_inverse(self.env._robot.data.root_quat_w, n_w)
+        return torch.sum(torch.square(n_b[:, :2]), dim=1)
+
+    def _reward_flat_orientation(self):
+        # (비교용) 기존 방식: 절대 수평 유지 — 경사면에선 몸통을 수평으로 강제함
         return torch.sum(torch.square(self.env._robot.data.projected_gravity_b[:, :2]), dim=1)
 
     def _reward_roll_orientation(self):
-        # 계단용: pitch(전후, idx 0)는 허용하고 roll(좌우, idx 1)만 벌 → 좌우 lean만 억제
+        # roll(좌우, idx 1)만 절대(중력) 기준으로 수평 유지 → 좌우 lean 억제. pitch(전후)는 건드리지 않음.
         return torch.square(self.env._robot.data.projected_gravity_b[:, 1])
+
+    def _reward_pitch_orientation(self):
+        # pitch(전후)만 지면과 평행: 국부 지면 법선의 body-x(전후) 성분만 벌.
+        # → 경사면에서 앞뒤로는 지면 기울기를 따라 숙이도록 허용/유도(roll은 절대 수평 유지와 분리).
+        n_w = self._estimate_terrain_normal_w()
+        n_b = quat_apply_inverse(self.env._robot.data.root_quat_w, n_w)
+        return torch.square(n_b[:, 0])
 
     def _reward_base_height(self):
         # Penalize base height away from target using COM height from height scanner

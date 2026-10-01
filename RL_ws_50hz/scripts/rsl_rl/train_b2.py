@@ -37,6 +37,8 @@ else:
     print("[INFO] Using rsl_rl_2.3.3 library")
 
 from rsl_rl.runners import OnPolicyRunner
+from isaaclab.utils.assets import retrieve_file_path
+from isaaclab_tasks.utils import get_checkpoint_path
 from B2_Lab.tasks.direct.b2_lab.agents.rsl_rl_ppo_cfg import B2LabFlatPPORunnerCfg
 from B2_Lab.tasks.direct.b2_lab.b2_lab_env_cfg import B2LabFlatEnvCfg
 from B2_Lab.tasks.direct.b2_lab.agents.vecenv_wrapper import RslRlVecEnvWrapper
@@ -61,10 +63,28 @@ def main():
 
     # 로그 디렉토리에 사용된 라이브러리 정보 포함
     lib_type = args_cli.rsl_rl_type
-    log_dir = os.path.join("logs", "rsl_rl", f"b2_{lib_type}", datetime.now().strftime("%Y-%m-%d_%H-%M-%S"))
+    log_root_path = os.path.abspath(os.path.join("logs", "rsl_rl", f"b2_{lib_type}"))
+
+    # --resume 시 이어서 학습할 checkpoint 경로를 새 log_dir 생성 전에 먼저 확정한다.
+    # (새 run 폴더를 먼저 만들면 그 빈 폴더가 '최신 run'으로 잡혀 검색이 실패함)
+    resume_path = None
+    if args_cli.resume:
+        if args_cli.checkpoint:
+            resume_path = retrieve_file_path(args_cli.checkpoint)
+        else:
+            # 지정 없으면 가장 최신 run 폴더의 최신 checkpoint를 사용
+            load_run = args_cli.load_run if args_cli.load_run is not None else ".*"
+            resume_path = get_checkpoint_path(log_root_path, load_run, "model_.*.pt")
+        print(f"[INFO] Resuming training from checkpoint: {resume_path}")
+
+    log_dir = os.path.join(log_root_path, datetime.now().strftime("%Y-%m-%d_%H-%M-%S"))
     os.makedirs(log_dir, exist_ok=True)
 
     runner = OnPolicyRunner(env, agent_cfg.to_dict(), log_dir=log_dir, device="cuda:0")
+
+    if resume_path is not None:
+        runner.load(resume_path)
+
     runner.learn(num_learning_iterations=agent_cfg.max_iterations, init_at_random_ep_len=True)
 
     env.close()

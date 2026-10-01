@@ -60,8 +60,8 @@ class PPO:
         base_thresholds = torch.ones(num_cost) * 0.01  # Default threshold
         base_thresholds[1] = 0.01
         # Active cost order: c1com_height, c2dof_pos, c3dof_vel,
-        # c5gait_pattern, c6undesired_contact
-        base_thresholds[3] = 0.15
+        # c4target_slew, c5gait_pattern, c6undesired_contact
+        base_thresholds[4] = 0.15
 
         self.con_thresholds = base_thresholds / (1.0 - gamma)  # Pre-normalize
 

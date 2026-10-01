@@ -60,12 +60,24 @@ class B2quadCost:
         return cost
 
     def _cost_c3dof_vel(self):
-        lower_violation = self.env._robot.data.joint_vel < -(10.0)
-        upper_violation = self.env._robot.data.joint_vel > (10.0)
-        violations = torch.logical_or(lower_violation, upper_violation)
-        violation_count = violations.sum(dim=1)
-        cost = violation_count / self.env.num_actions
-        return cost
+        # 역할별 안전 한계 hip/thigh/calf=10/17/10 rad/s부터 연속 비용을 부과한다.
+        # actuator nominal limit에서 관절당 cost=1이 되도록 남은 물리 여유폭으로 정규화한다.
+        safety_limit = self.env._dof_vel_safety_limits.unsqueeze(0)
+        nominal_limit = self.env._robot.data.soft_joint_vel_limits
+        normalized_excess = F.relu(
+            (self.env._robot.data.joint_vel.abs() - safety_limit) / (nominal_limit - safety_limit)
+        )
+        return normalized_excess.mean(dim=1)
+
+    def _cost_c4target_slew(self):
+        # 50 rad/s hard limit의 90%(45 rad/s)부터 raw 요청 변화율에 연속 비용을 부과한다.
+        # 45→0, 50→1(관절당)이 되며 50을 넘은 raw spike도 크기에 비례해 계속 증가한다.
+        hard_limit = self.env.cfg.target_slew_rate_limit
+        cost_start = hard_limit * self.env.cfg.target_slew_cost_ratio
+        normalized_excess = F.relu(
+            (self.env.requested_joint_target_rate - cost_start) / (hard_limit - cost_start)
+        )
+        return normalized_excess.mean(dim=1)
 
     def _cost_c4foot_clearance(self):
         # clearance 제약은 contact보다 보수적으로: c5/clock이 만드는 스윙(r>0.5)의
@@ -98,29 +110,25 @@ class B2quadCost:
         return cost
 
     def _cost_c5gait_pattern(self):
-        FL_phase = self.env.desired_contact_states[:, 0]
-        FR_phase = self.env.desired_contact_states[:, 1]
-        RL_phase = self.env.desired_contact_states[:, 2]
-        RR_phase = self.env.desired_contact_states[:, 3]
+        # desired_contact_states는 이미 smooth([0,1])하게 0.5를 통과함(_step_contact_targets).
+        desired = self.env.desired_contact_states  # [num_envs, 4]
+        actual = self.env.foot_contact_state.float()  # [num_envs, 4]
 
-        foot_contact_cost = (
-            FL_phase * (1.0 - self.env.foot_contact_state[:, 0].float())
-            + (1.0 - FL_phase) * self.env.foot_contact_state[:, 0].float()
-        )
-        foot_contact_cost += (
-            FR_phase * (1.0 - self.env.foot_contact_state[:, 1].float())
-            + (1.0 - FR_phase) * self.env.foot_contact_state[:, 1].float()
-        )
-        foot_contact_cost += (
-            RL_phase * (1.0 - self.env.foot_contact_state[:, 2].float())
-            + (1.0 - RL_phase) * self.env.foot_contact_state[:, 2].float()
-        )
-        foot_contact_cost += (
-            RR_phase * (1.0 - self.env.foot_contact_state[:, 3].float())
-            + (1.0 - RR_phase) * self.env.foot_contact_state[:, 3].float()
-        )
-        foot_contact_cost /= 4.0
-        cost = foot_contact_cost
+        # --- [현재] relu deadband 버전 ---
+        # 전환 경계(desired≈0.5)에서 penalty=0(deadband). swing↔stance 경계의 애매한 접촉엔 벌 안 줌.
+        # 장점: 경계 토글 완화. 단점: 전환 구간 gait 정밀도가 느슨해져 뒤뚱거림 유발 가능.
+        # ×2로 per-foot cost를 [0,1] 정규화(desired=0&접촉 또는 desired=1&미접촉에서 1.0).
+        # foot_contact_cost = (
+        #     actual * torch.relu(0.5 - desired) * 2.0
+        #     + (1.0 - actual) * torch.relu(desired - 0.5) * 2.0
+        # )
+        # cost = foot_contact_cost.sum(dim=1) / 4.0
+        # return cost
+
+        # --- [이전] linear blend 버전 (A/B용, 위 return 위로 올려 쓰면 됨) ---
+        # deadband 없이 desired에 선형 비례. 전환 구간에서도 항상 벌점(desired=0.5면 상수 0.5)이라
+        # gait 타이밍을 더 빡세게 강제 → 뒤뚱거림 적을 수 있음(대신 경계 토글엔 취약).
+        cost = (desired * (1.0 - actual) + (1.0 - desired) * actual).sum(dim=1) / 4.0
         return cost
 
     def _cost_torque_limit(self):
@@ -136,11 +144,20 @@ class B2quadCost:
         return cost
 
     def _cost_c6undesired_contact(self):
+        # (A) calf(정강이): 발 대신 닿아도 되지만 아래 둘 중 하나면 위반
+        #     - impact  : 순간 힘이 상한 초과 → 강한 지면반력(고무 완충 없어 충격/파손). "걸어두는 정도"만 허용.
+        #     - too_long: 작은 힘이라도 1 보행주기 넘게 연속 접촉 → 발처럼 안 떼고 받치는 치팅.
+        # (B) base_link+thigh: 넘어짐 → 닿는 순간(힘>임계) 즉시 위반.
+        #     종료는 delay 후에 오므로, 그 사이 이 위반 cost가 쌓여 죽음이 '제약 위반 이후'가 됨
+        #     → constraint가 자살(early terminate)을 벌하게 함.
         net_contact_forces = self.env._contact_sensor.data.net_forces_w_history
-        contact_force = net_contact_forces[:, -1, self.env._undesired_contact_body_ids]  # [num_envs, num_bodies, 3]
-        force_magnitudes = torch.norm(contact_force, dim=-1)  # [num_envs, num_bodies]
-        max_force = torch.max(force_magnitudes, dim=1)[0]  # [num_envs]
-        is_contact = max_force > 1.0  # [num_envs]
-        cost = is_contact.float()  # [num_envs]
-        cost * 100
+
+        calf_force = torch.max(torch.norm(net_contact_forces[:, :, self.env._undesired_contact_body_ids], dim=-1), dim=1)[0]  # [N, nbody]
+        calf_time = self.env._contact_sensor.data.current_contact_time[:, self.env._undesired_contact_body_ids]               # [N, nbody]
+        calf_violation = ((calf_force > self.env._calf_impact_force_th) | (calf_time > self.env._calf_contact_time_th)).any(dim=1)
+
+        body_force = torch.max(torch.norm(net_contact_forces[:, :, self.env._body_contact_ids], dim=-1), dim=1)[0]            # [N, nbody]
+        body_violation = (body_force > self.env._body_contact_force_th).any(dim=1)
+
+        cost = (calf_violation | body_violation).float()  # [N]
         return cost

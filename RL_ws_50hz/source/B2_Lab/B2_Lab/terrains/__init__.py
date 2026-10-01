@@ -11,4 +11,7 @@ from .custom_terrains import (  # noqa: F401
     CUSTOM_TERRAINS_CFG,
     PLAY_TERRAINS_CFG,
     ROUGH_TERRAINS_CFG,
+    STL_TERRAINS_CFG,
+    MeshImportedTerrainCfg,
+    imported_mesh_terrain,
 )

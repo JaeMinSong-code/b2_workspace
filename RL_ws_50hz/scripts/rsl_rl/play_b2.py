@@ -78,6 +78,7 @@ from B2_Lab.terrains import (
     CUSTOM_TERRAINS_CFG,
     CURRICULUM_TERRAINS_CFG,
     PLAY_TERRAINS_CFG,
+    STL_TERRAINS_CFG,
 )
 import isaaclab.terrains as terrain_gen
 
@@ -184,23 +185,27 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     env_cfg.scene.num_envs = args_cli.num_envs if args_cli.num_envs is not None else env_cfg.scene.num_envs
     env_cfg.sim.device = args_cli.device if args_cli.device is not None else env_cfg.sim.device
 
-    # Override terrain configuration for play
-    # 기본: 난이도 중간대로 좁힌 play 전용 소형 지형. 학습 terrain의 prim_path/physics_material 재사용.
+    ## Override terrain configuration for play
+    env_cfg.terrain.min_init_terrain_level = 1  # 추가 구현 필요
     env_cfg.terrain.terrain_generator = PLAY_TERRAINS_CFG
-    env_cfg.terrain.max_init_terrain_level = 0
+    env_cfg.terrain.max_init_terrain_level = 1
     env_cfg.terrain_curriculum = False  # 평가 중 terrain level 진급 끔
 
-    # 실제 학습에 사용한 지형(전체 난이도 range)으로 play하려면 위 3줄 대신 아래 사용:
     # env_cfg.terrain.terrain_generator = CURRICULUM_TERRAINS_CFG
     # env_cfg.terrain.max_init_terrain_level = 9   # 보고 싶은 난이도 레벨(0~9)
     # env_cfg.terrain_curriculum = False           # 평가 중 진급은 끔
+
+    # env_cfg.terrain.terrain_type = "generator"
+    # env_cfg.terrain.terrain_generator = STL_TERRAINS_CFG
+    # env_cfg.terrain.max_init_terrain_level = 0
+    # env_cfg.terrain_curriculum = False  # 평가 중 terrain level 진급 끔
 
     # env_cfg.debug_viz = True
     # env_cfg.foot_scanner_HR.debug_vis = True
     # env_cfg.foot_scanner_HL.debug_vis = True
     # env_cfg.foot_scanner_FR.debug_vis = True
     # env_cfg.foot_scanner_FL.debug_vis = True
-    # env_cfg.height_scanner.debug_vis = True
+    env_cfg.height_scanner.debug_vis = True
 
     log_root_path = os.path.join("logs", "rsl_rl", agent_cfg.experiment_name)
     log_root_path = os.path.abspath(log_root_path)
@@ -255,11 +260,11 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
             with torch.inference_mode():
                 prop_obs = obs_dict["observations"]["prop_obs"]
                 prop_obs_hist = obs_dict["observations"]["prop_obs_history"]
-                # v_hat, z_hat = ppo_runner.alg.aux_networks.cenet_infer(prop_obs_hist)
-                # actor_obs = torch.cat([prop_obs, v_hat, z_hat], dim=-1)
-                priv_latent = ppo_runner.alg.aux_networks.infer_priv_latent(prop_obs_hist)
-                velocity_latent = ppo_runner.alg.aux_networks.infer_velocity(prop_obs_hist)
-                actor_obs = torch.cat([prop_obs, velocity_latent, priv_latent], dim=-1)
+                v_hat, z_hat = ppo_runner.alg.aux_networks.cenet_infer(prop_obs_hist)
+                actor_obs = torch.cat([prop_obs, v_hat, z_hat], dim=-1)
+                # priv_latent = ppo_runner.alg.aux_networks.infer_priv_latent(prop_obs_hist)
+                # velocity_latent = ppo_runner.alg.aux_networks.infer_velocity(prop_obs_hist)
+                # actor_obs = torch.cat([prop_obs, velocity_latent, priv_latent], dim=-1)
                 actions = policy(actor_obs)
                 _, _, _, _, obs_dict = env.step(actions)
 

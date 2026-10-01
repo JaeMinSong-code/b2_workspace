@@ -39,29 +39,29 @@ class AuxiliaryNetworks(nn.Module):
         activation = nn.ELU()
         init_noise_std=1.0,
 
-        # CENet만 사용 중 — 아래 estimator/encoder들은 ppo_historyencoder용.
-        # 파라미터가 checkpoint에 저장되지 않도록 주석 처리 (ppo_historyencoder로
-        # 되돌릴 때는 이 블록과 아래 infer_* 메서드들을 함께 복구할 것)
-        self.velocity_estimator = build_mlp(
-            num_velocity_estimator_obs,
-            velocity_estimator_hidden_dims,
-            kwargs["velocity_estimator_output_dim"],
-            activation,
-        )
+        # # CENet만 사용 중 — 아래 estimator/encoder들은 ppo_historyencoder용.
+        # # 파라미터가 checkpoint에 저장되지 않도록 주석 처리 (ppo_historyencoder로
+        # # 되돌릴 때는 이 블록과 아래 infer_* 메서드들을 함께 복구할 것)
+        # self.velocity_estimator = build_mlp(
+        #     num_velocity_estimator_obs,
+        #     velocity_estimator_hidden_dims,
+        #     kwargs["velocity_estimator_output_dim"],
+        #     activation,
+        # )
 
-        self.privileged_encoder = build_mlp(
-            num_priv_encoder_obs,
-            privileged_encoder_hidden_dims,
-            kwargs["priv_encoder_output_dim"],
-            activation,
-        )
+        # self.privileged_encoder = build_mlp(
+        #     num_priv_encoder_obs,
+        #     privileged_encoder_hidden_dims,
+        #     kwargs["priv_encoder_output_dim"],
+        #     activation,
+        # )
 
-        self.height_encoder = build_mlp(
-            num_height_encoder_obs,
-            height_encoder_hidden_dims,
-            kwargs["height_encoder_output_dim"],
-            activation,
-        )
+        # self.height_encoder = build_mlp(
+        #     num_height_encoder_obs,
+        #     height_encoder_hidden_dims,
+        #     kwargs["height_encoder_output_dim"],
+        #     activation,
+        # )
 
         self.cenet_v_dim = kwargs["velocity_estimator_output_dim"]
         self.cenet_z_dim = cenet_z_dim
@@ -108,20 +108,20 @@ class AuxiliaryNetworks(nn.Module):
     def forward(self):
         raise NotImplementedError
 
-    @torch.jit.export
-    def infer_priv_latent(self, obs_priv):
-        priv = obs_priv
-        return self.privileged_encoder(priv)
+    # @torch.jit.export
+    # def infer_priv_latent(self, obs_priv):
+    #     priv = obs_priv
+    #     return self.privileged_encoder(priv)
 
     # @torch.jit.export
     # def infer_height_latent(self, obs_heights):
     #     heights = obs_heights
     #     return self.height_encoder(heights)
 
-    @torch.jit.export
-    def infer_velocity(self, obs_velocity_estimator):
-        obs = obs_velocity_estimator
-        return self.velocity_estimator(obs)
+    # @torch.jit.export
+    # def infer_velocity(self, obs_velocity_estimator):
+    #     obs = obs_velocity_estimator
+    #     return self.velocity_estimator(obs)
 
     @staticmethod
     def _reparameterise(mean, logvar):

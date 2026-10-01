@@ -121,6 +121,7 @@ class OnPolicyRunner:
         ep_infos = []
         command_infos = []
         cost_infos = []
+        extra_infos = {}   # terrain level, early-terminate rate 등 스칼라 로그(키별 리스트)
         rewbuffer = deque(maxlen=100)
         lenbuffer = deque(maxlen=100)
         cur_reward_sum = torch.zeros(self.env.num_envs, dtype=torch.float, device=self.device)
@@ -167,6 +168,15 @@ class OnPolicyRunner:
                             ep_infos.append(extras["log"]["Episode_Reward"])
                         if "Command" in extras["log"]:
                             command_infos.append(extras["log"]["Command"])
+                        # terrain level / early-terminate rate 등 스칼라 로그 수집.
+                        # extras["log"]는 스텝 간 유지되므로, env가 실제 리셋 때 갱신한 값을
+                        # 중복 없이 담으려면 dones가 있는 스텝에서만 수집한다.
+                        if (dones > 0).any():
+                            for k, v in extras["log"].items():
+                                if k in ("Episode_Reward", "Command"):
+                                    continue
+                                v = v.float().mean().item() if isinstance(v, torch.Tensor) else float(v)
+                                extra_infos.setdefault(k, []).append(v)
 
                         cur_reward_sum += rewards
                         # Update episode length
@@ -174,8 +184,8 @@ class OnPolicyRunner:
                         # Clear data for completed episodes
                         # -- common
                         new_ids = (dones > 0).nonzero(as_tuple=False)
-                        # rewbuffer.extend(cur_reward_sum[new_ids][:, 0].cpu().numpy().tolist()) # 나중에 대거 사용시 필요
-                        # lenbuffer.extend(cur_episode_length[new_ids][:, 0].cpu().numpy().tolist())
+                        rewbuffer.extend(cur_reward_sum[new_ids][:, 0].cpu().tolist())
+                        lenbuffer.extend(cur_episode_length[new_ids][:, 0].cpu().tolist())
                         cur_reward_sum[new_ids] = 0
                         cur_episode_length[new_ids] = 0
                 stop = time.time()
@@ -197,6 +207,7 @@ class OnPolicyRunner:
                 if it % self.save_interval == 0:
                     self.save(os.path.join(self.log_dir, f"model_{it}.pt"))
             ep_infos.clear()
+            extra_infos.clear()
 
         if self.log_dir is not None:
             self.save(os.path.join(self.log_dir, f"model_{self.current_learning_iteration}.pt"))
@@ -221,6 +232,12 @@ class OnPolicyRunner:
         if "cost_returns_per_type" in locs:
             for i in range(locs["cost_returns_per_type"].shape[0]):
                 self.writer.add_scalar(f"CostReturn/cost_{i}", locs["cost_returns_per_type"][i].item(), locs["it"])
+
+        # -- 추가 스칼라 로그: terrain level(Curriculum/*), early-terminate(Episode_Termination/*) 등.
+        #    키에 이미 그룹 prefix가 있어 tensorboard에서 알아서 묶임.
+        for key, vals in locs.get("extra_infos", {}).items():
+            if len(vals) > 0:
+                self.writer.add_scalar(key, statistics.mean(vals), locs["it"])
 
         # -- Policy
         self.writer.add_scalar("Policy/mean_noise_std", mean_std.item(), locs["it"])
@@ -287,6 +304,7 @@ class OnPolicyRunner:
             "aux_net_state_dict": self.alg.aux_networks.state_dict(),
             "aux_net_optimizer_state_dict": self.alg.aux_networks_optimizer.state_dict(),
             "iter": self.current_learning_iteration,
+            "learning_rate": self.alg.learning_rate,
             "infos": infos,
         }
         # saved_dict["obs_history_norm_state_dict"] = self.obs_history_normalizer.state_dict()
@@ -320,6 +338,26 @@ class OnPolicyRunner:
             except ValueError:
                 # 구버전 checkpoint는 미사용 네트워크 파라미터까지 optimizer에 있어 그룹 크기 불일치
                 print("[WARN] aux optimizer state 불일치(구버전 checkpoint) — optimizer는 새로 초기화된 상태로 진행")
+
+            # adaptive LR 스케줄의 현재 learning_rate 복원.
+            # 복원 안 하면 resume 첫 업데이트가 cfg 초기값(1e-3)으로 시작 → 수렴한(1e-5) 정책에
+            # 100배 큰 스텝이 가해져 actor/cost_critic이 발산함(cost 폭주/음수).
+            # 신버전 checkpoint는 저장된 learning_rate를, 구버전은 복원된 optimizer의 lr을 사용.
+            if "learning_rate" in loaded_dict:
+                self.alg.learning_rate = loaded_dict["learning_rate"]
+            else:
+                self.alg.learning_rate = self.alg.actor_optimizer.param_groups[0]["lr"]
+            for optimizer in (
+                self.alg.actor_optimizer,
+                self.alg.reward_critic_optimizer,
+                self.alg.cost_critic_optimizer,
+            ):
+                for param_group in optimizer.param_groups:
+                    param_group["lr"] = self.alg.learning_rate
+
+        # resume 시 이전 학습의 iteration을 이어받아 로그/체크포인트 번호가 연속되도록 복원
+        # (구버전 checkpoint에 "iter"가 없으면 0부터 시작)
+        self.current_learning_iteration = loaded_dict.get("iter", 0)
 
         return loaded_dict["infos"]
 

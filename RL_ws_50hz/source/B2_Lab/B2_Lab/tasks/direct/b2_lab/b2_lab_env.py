@@ -65,7 +65,15 @@ class B2LabEnv(DirectRLEnv):
 
     def _pre_physics_step(self, actions: torch.Tensor):
         self._actions = actions.clone()
-        self._processed_actions = self._action_scale * self._actions + self._robot.data.default_joint_pos
+        self.raw_joint_pos_target = self._action_scale * self._actions + self._robot.data.default_joint_pos
+
+        # 실기 backend와 동일하게 이전에 실제 적용한 목표각을 기준으로 slew를 제한한다.
+        # raw action은 관측/action-rate reward에 그대로 남겨 정책 출력의 급변도 별도로 억제한다.
+        requested_delta = self.raw_joint_pos_target - self.last_joint_pos_target
+        self.requested_joint_target_rate = requested_delta.abs() / self.dt
+        max_target_delta = self.cfg.target_slew_rate_limit * self.dt
+        applied_delta = torch.clamp(requested_delta, min=-max_target_delta, max=max_target_delta)
+        self._processed_actions = self.last_joint_pos_target + applied_delta
         self.joint_pos_target = self._processed_actions.clone()
 
         # World frame에서 발 위치 가져오기 (이름 기반 foot body id, 순서 [FL,FR,RL,RR])
@@ -208,11 +216,11 @@ class B2LabEnv(DirectRLEnv):
 
     def _get_dones(self) -> tuple[torch.Tensor, torch.Tensor]:
         time_out = self.episode_length_buf >= self._max_episode_length - 1
-        net_contact_forces = self._contact_sensor.data.net_forces_w_history
-        base_contact = torch.any(torch.max(torch.norm(net_contact_forces[:, :, self._base_id], dim=-1), dim=1)[0] > 1.0, dim=1)
-        # body_contact = torch.any(torch.max(torch.norm(net_contact_forces[:, :, self._body_contact_ids], dim=-1), dim=1)[0] > 1.0, dim=1)
-        died = base_contact
-        # died = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        # base_link+thigh 접촉이 delay(초) 넘게 지속되면 종료 (즉시 종료 X).
+        # delay 동안 c6 제약이 위반으로 cost를 누적 → 죽음이 '제약 위반 이후'에 오게 되어
+        # constraint가 자살 경로를 벌함(+ ppo_cnet의 death cost bootstrap과 상보).
+        body_contact_time = self._contact_sensor.data.current_contact_time[:, self._body_contact_ids]  # [N, nbody]
+        died = (body_contact_time > self._body_contact_term_delay).any(dim=1)
         return died, time_out
 
     def _update_terrain_levels(self, env_ids: torch.Tensor):
@@ -257,6 +265,13 @@ class B2LabEnv(DirectRLEnv):
         self._resample_commands(env_ids)
         joint_pos = self._robot.data.default_joint_pos[env_ids]
         joint_vel = self._robot.data.default_joint_vel[env_ids]
+        # 첫 policy step의 기준을 default pose로 맞춰 reset 직후 가짜 slew 위반을 방지한다.
+        self.raw_joint_pos_target[env_ids] = joint_pos
+        self.requested_joint_target_rate[env_ids] = 0.0
+        self._processed_actions[env_ids] = joint_pos
+        self.joint_pos_target[env_ids] = joint_pos
+        self.last_joint_pos_target[env_ids] = joint_pos
+        self.last_last_joint_pos_target[env_ids] = joint_pos
         default_root_state = self._robot.data.default_root_state[env_ids]
         default_root_state[:, :3] += self._terrain.env_origins[env_ids]
         self._robot.write_root_pose_to_sim(default_root_state[:, :7], env_ids)
@@ -272,8 +287,14 @@ class B2LabEnv(DirectRLEnv):
 
         # 종료 로깅
         termination_extras = dict()
-        termination_extras["Episode_Termination/base_contact"] = torch.count_nonzero(self.reset_terminated[env_ids]).item()
-        termination_extras["Episode_Termination/time_out"] = torch.count_nonzero(self.reset_time_outs[env_ids]).item()
+        n_died = torch.count_nonzero(self.reset_terminated[env_ids]).item()
+        n_timeout = torch.count_nonzero(self.reset_time_outs[env_ids]).item()
+        n_reset = max(env_ids.numel(), 1)
+        termination_extras["Episode_Termination/base_contact"] = n_died
+        termination_extras["Episode_Termination/time_out"] = n_timeout
+        # early-terminate 되는 정도: 이번 리셋 배치에서 (넘어짐 종료 / 전체 종료) 비율 ∈ [0,1].
+        # 1에 가까울수록 timeout 못 채우고 일찍 죽는 것(치팅/실패), 0에 가까울수록 오래 버팀.
+        termination_extras["Episode_Termination/early_term_rate"] = n_died / n_reset
 
         # self.extras에 통합
         self.extras["log"] = dict()
@@ -431,8 +452,29 @@ class B2LabEnv(DirectRLEnv):
         self.num_actions = gym.spaces.flatdim(self.single_action_space)  # B2 : 12
         self._actions = torch.zeros(self.num_envs, gym.spaces.flatdim(self.single_action_space), device=self.device)
         self._hip_roll_joint_ids, _ = self._robot.find_joints(".*_hip_joint")
+        self._thigh_pitch_joint_ids, _ = self._robot.find_joints(".*_thigh_joint")
+        self._calf_knee_joint_ids, _ = self._robot.find_joints(".*_calf_joint")
         self._action_scale = torch.full((self.num_actions,), self.cfg.action_scale, device=self.device)
         self._action_scale[self._hip_roll_joint_ids] *= self.cfg.hip_roll_action_scale_factor
+
+        # 배열 순서를 가정하지 않고 joint name으로 역할별 안전 속도 한계를 구성한다.
+        self._dof_vel_safety_limits = torch.full((self.num_actions,), float("nan"), device=self.device)
+        self._dof_vel_safety_limits[self._hip_roll_joint_ids] = self.cfg.hip_joint_vel_limit
+        self._dof_vel_safety_limits[self._thigh_pitch_joint_ids] = self.cfg.thigh_joint_vel_limit
+        self._dof_vel_safety_limits[self._calf_knee_joint_ids] = self.cfg.calf_joint_vel_limit
+        if not torch.isfinite(self._dof_vel_safety_limits).all():
+            raise RuntimeError("Every action joint must match hip, thigh, or calf for velocity limits.")
+        # data.soft_joint_vel_limits는 actuator 모델이 처음 돌기 전(init 시점)엔 전부 0이므로
+        # 검증은 actuator 설정값으로 직접 조립한다 (runtime cost는 동일 값이 채워진 data 버퍼 사용).
+        nominal_vel_limits = torch.zeros(self.num_actions, device=self.device)
+        for actuator in self._robot.actuators.values():
+            nominal_vel_limits[actuator.joint_indices] = actuator.velocity_limit[0]
+        if torch.any(nominal_vel_limits <= self._dof_vel_safety_limits):
+            raise ValueError(
+                "Each nominal joint velocity limit must exceed its configured safety limit: "
+                f"nominal={nominal_vel_limits.tolist()}, safety={self._dof_vel_safety_limits.tolist()}"
+            )
+
         self._commands = torch.zeros(self.num_envs, 3, device=self.device)
         self._heading_cmd = torch.zeros(self.num_envs, device=self.device)
         self._processed_actions = torch.zeros(self.num_envs, gym.spaces.flatdim(self.single_action_space), device=self.device)
@@ -448,8 +490,25 @@ class B2LabEnv(DirectRLEnv):
         self._feet_ids_contact, _ = self._contact_sensor.find_bodies(_FOOT_ORDER, preserve_order=True)  # contact 데이터용(net_forces)
         self._base_id, _ = self._contact_sensor.find_bodies("base_link")
 
+        # calf 접촉 → constraint(cost), base_link+thigh 접촉 → termination.
+        # find_bodies는 (name_keys, preserve_order) 시그니처라 반드시 '리스트'로 넘겨야 두 패턴이 다 매칭됨
+        # (기존 find_bodies("base_link", ".*thigh.*")는 ".*thigh.*"가 preserve_order로 먹혀 base_link만 잡히는 버그였음)
         self._undesired_contact_body_ids, _ = self._contact_sensor.find_bodies([".*calf.*"])
-        self._body_contact_ids, _ = self._contact_sensor.find_bodies("base_link", ".*thigh.*")
+        self._body_contact_ids, _ = self._contact_sensor.find_bodies(["base_link", ".*thigh.*"])
+
+        # calf(undesired_contact) 제약 임계 — 발 대신 닿는 건 허용하되 두 조건 중 하나라도 위반 시 제약:
+        #  (1) 순간 힘 상한: 고무 완충이 없으므로 강한 지면반력 생성 금지("걸어두는 정도"만 허용). 튜닝 포인트.
+        #      → 정상 보행 시 발 peak GRF보다 낮게 설정(로그의 foot_force 참고해 조정).
+        #  (2) 연속 접촉시간 상한: 발처럼 매 보행주기 떼야 함. 1 보행주기(≈1/1.4=0.71s) 넘게 딛으면
+        #      작은 힘이라도 제약 → 뒤로 앉아 calf로 받치는 치팅 차단. (termination은 별개로 닿으면 즉시 종료)
+        self._calf_impact_force_th = 150.0   # [N] calf 순간(history peak) 힘 상한
+        self._calf_contact_time_th = 0.7     # [s] calf 연속 접촉 허용 시간 (≈1 보행주기)
+
+        # base_link+thigh 접촉 = 넘어짐. 닿는 순간 c6 제약 위반(cost)이 되고,
+        # 즉시 종료하지 않고 delay(초)만큼 지속되면 종료 → 그 사이 위반 cost가 실제로 쌓여
+        # "죽음이 제약 위반 이후에 오도록" 만들어 constraint가 자살 경로를 벌하게 함.
+        self._body_contact_force_th = 1.0    # [N] base+thigh 접촉 판정 힘 임계 (c6 위반 트리거)
+        self._body_contact_term_delay = 0.1  # [s] 이 시간 이상 지속 접촉하면 종료
         # 발 4개의 collision shape 인덱스를 body→shape 매핑으로 정확히 계산 (USD 마다 shape 개수 상이)
         self._foot_shape_ids = self._compute_foot_shape_ids()
         self.actuator_stiffness_gains = torch.zeros(self.num_envs, self.num_actions, dtype=torch.float, device=self.device, requires_grad=False)
@@ -498,6 +557,8 @@ class B2LabEnv(DirectRLEnv):
         self.foot_pos_b = torch.zeros(self.num_envs, 4, 3, device=self.device) 
         self.foot_velocities_b = torch.zeros(self.num_envs, 4, 3, device=self.device)
         self.foot_rel_velocities_b = torch.zeros(self.num_envs, 4, 3, device=self.device)
+        self.raw_joint_pos_target = torch.zeros(self.num_envs, self.num_actions, dtype=torch.float, device=self.device, requires_grad=False)
+        self.requested_joint_target_rate = torch.zeros(self.num_envs, self.num_actions, dtype=torch.float, device=self.device, requires_grad=False)
         self.joint_pos_target = torch.zeros(self.num_envs, self.num_actions, dtype=torch.float, device=self.device, requires_grad=False)
         self.last_joint_pos_target = torch.zeros(self.num_envs, self.num_actions, dtype=torch.float, device=self.device, requires_grad=False)
         self.last_last_joint_pos_target = torch.zeros(self.num_envs, self.num_actions, dtype=torch.float, device=self.device, requires_grad=False)
