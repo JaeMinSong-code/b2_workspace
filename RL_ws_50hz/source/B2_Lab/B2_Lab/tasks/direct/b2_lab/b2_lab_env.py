@@ -52,6 +52,22 @@ class B2LabEnv(DirectRLEnv):
         self.cfg.terrain.num_envs = self.scene.cfg.num_envs
         self.cfg.terrain.env_spacing = self.scene.cfg.env_spacing
         self._terrain = self.cfg.terrain.class_type(self.cfg.terrain)
+        # min_init_terrain_level: IsaacLab TerrainImporter 는 초기 레벨을 [0, max_init] 에서만
+        # 샘플한다(하한 0 고정). cfg.terrain.min_init_terrain_level 를 주면 생성 직후
+        # terrain_levels 를 [min, max] 범위로 다시 샘플하고 env_origins 를 재계산한다.
+        # (예: play 에서 min=max=2 로 모든 로봇을 특정 레벨에 고정). curriculum(terrain_levels
+        # 존재) 지형에서만 동작하고 plane 지형엔 영향 없음.
+        min_init = getattr(self.cfg.terrain, "min_init_terrain_level", None)
+        if min_init is not None and getattr(self._terrain, "terrain_levels", None) is not None:
+            num_rows = self._terrain.terrain_origins.shape[0]
+            max_init = self.cfg.terrain.max_init_terrain_level
+            max_init = (num_rows - 1) if max_init is None else min(max_init, num_rows - 1)
+            lo = max(0, min(int(min_init), max_init))
+            levels = self._terrain.terrain_levels
+            levels[:] = torch.randint(lo, max_init + 1, levels.shape, device=levels.device)
+            self._terrain.env_origins[:] = self._terrain.terrain_origins[
+                levels, self._terrain.terrain_types
+            ]
         # clone and replicate
         self.scene.clone_environments(copy_from_source=False)
 
@@ -224,21 +240,30 @@ class B2LabEnv(DirectRLEnv):
         return died, time_out
 
     def _update_terrain_levels(self, env_ids: torch.Tensor):
-        """이번 에피소드 이동거리를 보고 해당 env의 terrain level을 올리거나 내린다.
-        (IsaacLab ``mdp.terrain_levels_vel`` 과 동일 로직, direct env용 이식)
-        주의: root state를 새 위치로 쓰기 전에(=에피소드 종료 위치일 때) 호출해야 한다."""
-        # 스폰 원점에서 실제로 이동한 수평 거리
-        distance = torch.norm(
-            self._robot.data.root_pos_w[env_ids, :2] - self._terrain.env_origins[env_ids, :2],
-            dim=1,
-        )
-        # 지형 한 칸의 절반 이상 이동 → 진급
-        move_up = distance > self._terrain.cfg.terrain_generator.size[0] / 2
-        # 명령대로 갔어야 할 거리의 절반도 못 감 → 강등 (진급 대상은 제외)
-        move_down = (
-            distance < torch.norm(self._commands[env_ids, :2], dim=1) * self._max_episode_length_s * 0.5
-        )
-        move_down *= ~move_up
+        """지령 추종 '품질' 기반으로 terrain level을 올리거나 내린다.
+
+        (구) IsaacLab ``mdp.terrain_levels_vel`` 은 '스폰 원점에서 멀어진 직선 거리'로
+        승급/강등을 판정했다. 그러나 이 환경은 저속 지령(lin_vel_x ±0.5)·10s 리샘플 부호반전·
+        yaw 지령(±0.5 → 제자리에서 원 그리기) 때문에 '완벽히 추종해도' 원점에서 size/2(=4m)
+        만큼 멀어지질 못한다. 그 결과 승급이 거의 안 뜨고 강등만 매 에피소드 발동해서, 추종
+        성능과 무관하게 terrain level이 바닥에 핀 고정됐다(velocity tracking은 max인데 level 평균 1).
+
+        대신 '이번 에피소드에서 선속도 지령을 얼마나 잘 따라갔는가'를 competence 지표로 쓴다:
+        valid-command(cmd_mag>0.1) step들의 tracking_lin_vel 보상 평균 track_q ∈ [0,1].
+        부호반전·yaw 회전과 무관하게 '잘 따라가면 승급'이 되므로 변위 기반의 decoupling이 사라진다.
+          - track_q > up_threshold   → 승급 (이 난이도를 충분히 소화 → 더 어렵게)
+          - track_q < down_threshold → 강등 (못 따라감/서버림 → 더 쉽게)
+          - zero-command만으로 끝난 에피소드(count==0)는 정보가 없어 레벨 유지.
+        주의: _reset_idx에서 _ep_track_sum/_ep_track_count가 리셋되기 전에 호출해야 한다."""
+        count = self._ep_track_count[env_ids]
+        has_cmd = count > 0
+        # count==0인 env는 0으로 두되(아래 has_cmd로 막힘) 0-division만 방어.
+        track_q = self._ep_track_sum[env_ids] / count.clamp(min=1.0)
+        up_thr = getattr(self.cfg, "terrain_curriculum_up_threshold", 0.8)
+        down_thr = getattr(self.cfg, "terrain_curriculum_down_threshold", 0.5)
+        move_up = has_cmd & (track_q > up_thr)
+        move_down = has_cmd & (track_q < down_thr)
+        move_down &= ~move_up
         self._terrain.update_env_origins(env_ids, move_up, move_down)
 
     def _reset_idx(self, env_ids: torch.Tensor | None):
@@ -250,14 +275,15 @@ class B2LabEnv(DirectRLEnv):
             self._update_terrain_levels(env_ids)
         self._robot.reset(env_ids)
         super()._reset_idx(env_ids)
-        if len(env_ids) == self.num_envs:
-            m = int(self._max_episode_length)
-            self.episode_length_buf[:] = torch.randint_like(self.episode_length_buf, low=max(1, int(0.5 * m)), high=m)
+        # if len(env_ids) == self.num_envs:
+        #     m = int(self._max_episode_length)
+        #     self.episode_length_buf[:] = torch.randint_like(self.episode_length_buf, low=max(1, int(0.5 * m)), high=m)
         self._actions[env_ids] = 0.0
         self.last_actions[env_ids] = 0.
         self.last_last_actions[env_ids] = 0.
         self.gait_indices[env_ids] = 0
         self.foot_contact_state[env_ids] = False
+        self.swing_clearance_hold_steps[env_ids] = 0
         self.prev_foot_positions_mean[env_ids] = 0.0
         self.foot_velocity_mean[env_ids] = 0.0
         self.gait_types[env_ids] = torch.randint(0, 1, (len(env_ids),), device=self.device)
@@ -310,8 +336,8 @@ class B2LabEnv(DirectRLEnv):
 
     def _step_contact_targets(self):
         # gait_prev = self.gait_indices.clone()
-        self.gait_indices = torch.remainder(self.gait_indices + self.dt * 1.4, 1.0)
-        durations = torch.full((self.num_envs, 1), 0.6, device=self.device)
+        self.gait_indices = torch.remainder(self.gait_indices + self.dt * self.cfg.gait_frequency_hz, 1.0)
+        durations = torch.full((self.num_envs, 1), self.cfg.gait_stance_fraction, device=self.device)
         trott = torch.tensor([0.0, 0.5, 0.5, 0.0], device=self.device).unsqueeze(0)
         gait_offsets = trott
         foot_indices = torch.remainder(self.gait_indices.unsqueeze(1) + gait_offsets, 1.0)
@@ -566,6 +592,8 @@ class B2LabEnv(DirectRLEnv):
         self.last_last_actions = torch.zeros(self.num_envs, self.num_actions, dtype=torch.float, device=self.device, requires_grad=False)
 
         self.foot_force = torch.zeros(self.num_envs, 4, 3, device=self.device)
+        # 발별이 아닌 로봇별 걸림 기억. 하나의 발이 걸리면 네 발에 공통 적용.
+        self.swing_clearance_hold_steps = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
         self.foot_contact_time = torch.zeros((self.num_envs, 4), device=self.device)
         self.zero_command = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         # 제로 커맨드 래치: 발별로 스윙 종료(stance 진입) 이후 1로 고정
@@ -661,6 +689,7 @@ class B2LabEnv(DirectRLEnv):
         }
 
     def compute_reward(self):
+        self.reward_container.update_swing_clearance_hold()
         self.rew_buf[:] = 0.
         self.rew_buf_pos[:] = 0.
         self.rew_buf_neg[:] = 0.

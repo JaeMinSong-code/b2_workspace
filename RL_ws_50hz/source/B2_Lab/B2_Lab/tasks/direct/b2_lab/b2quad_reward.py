@@ -1,6 +1,8 @@
+from math import ceil
+
 import torch
 
-from isaaclab.utils.math import quat_apply_inverse
+from isaaclab.utils.math import quat_apply, quat_apply_inverse
 
 class B2quadReward:
     def __init__(self, env):
@@ -8,6 +10,22 @@ class B2quadReward:
 
     def load_env(self, env):
         self.env = env
+
+    def update_swing_clearance_hold(self):
+        """한 발의 걸림을 로봇 전체에 기억. policy step마다 한 번 호출한다."""
+        forces = self.env.foot_force
+        horizontal = torch.linalg.vector_norm(forces[..., :2], dim=-1)
+        vertical = forces[..., 2].abs()
+        cfg = self.env.cfg.rewards
+        stumble = (horizontal > cfg.stumble_ratio * vertical) & self.env.foot_contact_state
+        valid = (self.env.episode_length_buf > 1) & (~self.env.reset_buf.bool())
+        triggered = stumble.any(dim=1) & valid
+        # 정수 step으로 유지하여 float 누적으로 인한 만료 시점 오차를 피한다.
+        hold_steps = ceil(cfg.contact_vel_horizontal_hold_s / self.env.dt)
+        remaining = self.env.swing_clearance_hold_steps
+        remaining.sub_(1).clamp_min_(0)
+        remaining[triggered] = hold_steps
+        remaining[~valid] = 0
 
     # ------------ reward functions ----------------
 
@@ -144,7 +162,7 @@ class B2quadReward:
     def _reward_tracking_ang_vel(self):
         # Tracking of angular velocity commands (yaw)
         ang_vel_error = torch.square(self.env._commands[:, 2] - self.env._robot.data.root_ang_vel_b[:, 2])
-        return torch.exp(-ang_vel_error / self.env.cfg.rewards.tracking_sigma)
+        return torch.exp(-ang_vel_error / self.env.cfg.rewards.tracking_yaw_sigma)
 
     def _reward_penalty_ang_vel(self):
         # Tracking of angular velocity commands (yaw)
@@ -226,31 +244,66 @@ class B2quadReward:
         return slip_penalty.sum(dim=1)
 
     def _reward_contact_vel(self):
-        # 지면 '상대' clearance 기준 가우시안 가중치 (계단에서도 0=착지 기준이 맞음).
-        # footscanner_height_data: [B,4] 각 발 밑 지면 대비 clearance(m), 순서 = foot_velocities_b 와 동일.
-        foot_heights = self.env.footscanner_height_data                     # [B, 4]
-        contact_vel_weight = torch.exp(-torch.square(foot_heights) / (0.01 ** 2))  # 지면 ~1cm 이내에서만 활성
-        # 발이 지면 가까울수록 & 빠를수록 페널티 (swing/stance 라벨 무관, 높이 게이트가 대신함)
-        foot_speed = torch.linalg.norm(self.env.foot_velocities_b, dim=-1)  # [B, 4]
-        contact_vel_per_foot = foot_speed * contact_vel_weight             # [B, 4]
-        # 평균 + 최악 발 강조
-        foot_contact_vel = contact_vel_per_foot.mean(dim=1) + 0.5 * contact_vel_per_foot.max(dim=1).values
-        # 리셋 직후 finite-diff 발속도 스파이크 제거 (prev_foot_positions=0 → 가짜 대속도)
-        valid_step = (self.env.episode_length_buf > 1) & (~self.env.reset_buf.bool())
-        return foot_contact_vel * valid_step.float()
+        # 높이에 따른 발 속도 페널티를 통합. 두 성분 모두 WORLD 좌표계:
+        # 몸통 pitch/roll 때문에 수직 이륙이 수평 움직임으로 벌어지지 않는다.
+        cfg = self.env.cfg.rewards
+        heights = self.env.footscanner_height_data  # [B,4], 주변 최고 지형 대비 clearance
+        velocity_w = self.env._robot.data.body_lin_vel_w[:, self.env._feet_ids]
 
-    def _reward_swing_horizontal(self):
-        # style: 지면 근처에선 수평(xy) 발 움직임 억제, 높이 뜰수록 게이트가 풀려 수평 이동 자유.
-        # → 발이 수직으로 뜨고 내려오는 자연스러운 스윙 유도(계단 라이저 stubbing 감소).
-        foot_heights = self.env.footscanner_height_data                     # [B, 4] 지면 대비 clearance(m)
-        near_ground = torch.exp(-torch.square(foot_heights) / (0.06 ** 2))  # 지면 근처 1, ~10cm 이상이면 ~0
-        # 수직(z) 이지/착지는 허용, 수평(xy) 성분만 페널티. foot_velocities_b는 planted foot이면 ≈0.
-        horiz_speed = torch.linalg.norm(self.env.foot_velocities_b[:, :, :2], dim=-1)  # [B, 4]
-        penalty_per_foot = horiz_speed * near_ground                        # [B, 4]
-        style = penalty_per_foot.mean(dim=1) + 0.5 * penalty_per_foot.max(dim=1).values
-        # contact_vel과 동일하게 리셋 직후 발속도 스파이크 제거
+        # 착지: 지면 근처의 하강 속도만 억제. 상승 속도는 벌하지 않는다.
+        vertical_gate = torch.exp(-torch.square(heights / cfg.contact_vel_vertical_sigma))
+        vertical = torch.relu(-velocity_w[..., 2]) * vertical_gate
+        vertical_cost = vertical.mean(dim=1) + 0.5 * vertical.amax(dim=1)
+
+        # 수평: 기존의 전 발 공유 충돌 타이머와 음수 clearance 처리를 유지.
+        horizontal_sigma = torch.where(
+            self.env.swing_clearance_hold_steps > 0,
+            cfg.contact_vel_horizontal_sigma_stumble,
+            cfg.contact_vel_horizontal_sigma,
+        ).unsqueeze(1)
+        horizontal_gate = torch.exp(-torch.square(heights.clamp_min(0.0) / horizontal_sigma))
+        horizontal = torch.linalg.vector_norm(velocity_w[..., :2], dim=-1) * horizontal_gate
+        horizontal_cost = horizontal.mean(dim=1) + 0.5 * horizontal.amax(dim=1)
+        # 성분별로 집계한 뒤 합산: 서로 다른 발이 수평/하강 최대여도 기존 크기 유지.
+        cost = cfg.contact_vel_vertical_weight * vertical_cost + cfg.contact_vel_horizontal_weight * horizontal_cost
+        valid = (self.env.episode_length_buf > 1) & ~self.env.reset_buf.bool()
+        return cost * valid.float()
+
+    def _reward_liftoff_backward(self):
+        # 충돌 예약 없이 매 스윙 초반에만 진행 반대 방향의 발 속도를 안내한다.
+        # 실제 상승/접촉 여부로 gate하지 않아 막혀 멈춘 발도 오차를 받는다.
+        cfg = self.env.cfg.rewards
+        command_b = torch.zeros_like(self.env._commands[:, :3])
+        command_b[:, :2] = self.env._commands[:, :2]
+        command_xy_w = quat_apply(self.env._robot.data.root_quat_w, command_b)[:, :2]
+        command_speed = torch.linalg.vector_norm(command_xy_w, dim=-1, keepdim=True)
+        direction_w = command_xy_w / command_speed.clamp_min(1e-6)
+        target_xy_w = -cfg.liftoff_backward_speed * direction_w
+
+        swing_phase = (self.env.foot_indices - self.env.cfg.gait_stance_fraction) / (1.0 - self.env.cfg.gait_stance_fraction)
+        u = (swing_phase / cfg.liftoff_backward_phase_end).clamp(0.0, 1.0)
+        phase_weight = torch.where((u > 0) & (u < 1), torch.sin(torch.pi * u).square(), 0.0)
+        velocity_xy_w = self.env._robot.data.body_lin_vel_w[:, self.env._feet_ids, :2]
+        error = torch.linalg.vector_norm(velocity_xy_w - target_xy_w[:, None, :], dim=-1)
+        per_foot = error * phase_weight
+        cost = per_foot.mean(dim=1) + 0.5 * per_foot.amax(dim=1)
+        moving = command_speed.squeeze(1) > self.env.cfg.commands.zero_command_threshold
+        valid = (self.env.episode_length_buf > 1) & ~self.env.reset_buf.bool() & moving
+        return cost * valid.float()
+
+    def _reward_feet_stumble(self):
+        # 계단 라이저(수직면)에 발이 부딪혀 뒤로 걸리는 'stumble' 억제.
+        # 라이저에 부딪히면 수평(xy) 접촉력이 수직(z) 접촉력보다 커진다(정상 보행/stance는 수직력 지배).
+        # 수평력이 |수직력|의 stumble_ratio 배를 넘는 발을 '걸림'으로 세어 벌한다.
+        # world-frame 비교라 경사면 normal의 수평성분은 tan(경사)≈0.7 수준 → ratio≥2면 slope 오탐 거의 없음.
+        foot_forces = self.env.foot_force                      # [N, 4, 3] 각 발 net contact force(world), [FL,FR,RL,RR]
+        horiz = torch.norm(foot_forces[:, :, :2], dim=-1)      # [N, 4] 수평 접촉력 크기
+        vert = torch.abs(foot_forces[:, :, 2])                 # [N, 4] 수직 접촉력 크기
+        ratio = getattr(self.env.cfg.rewards, "stumble_ratio", 2.0)
+        stumble = (horiz > ratio * vert) & self.env.foot_contact_state  # 접촉 중이면서 수평력 지배
+        # 리셋 직후 접촉력 스파이크 제거 (다른 contact 리워드와 동일 가드)
         valid_step = (self.env.episode_length_buf > 1) & (~self.env.reset_buf.bool())
-        return style * valid_step.float()
+        return torch.sum(stumble.float(), dim=1) * valid_step.float()
 
     def _scheduled_swing_mask(self):
         # desired_contact_states는 [0,1] 연속값(stance일 확률). 0.5 미만이면 swing 목표.

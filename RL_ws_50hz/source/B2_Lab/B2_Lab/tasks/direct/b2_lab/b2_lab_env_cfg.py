@@ -56,7 +56,7 @@ class EventCfg:
     push_robot = EventTerm(
         func=mdp.push_by_setting_velocity,
         mode="interval",
-        interval_range_s=(10.0, 15.0),
+        interval_range_s=(10.0, 5.0),
         params={
             "asset_cfg": SceneEntityCfg("robot"),
             "velocity_range": {"x": (-0.5, 0.5), "y": (-0.5, 0.5)},
@@ -148,6 +148,8 @@ class B2LabFlatEnvCfg(DirectRLEnvCfg):
     decimation = 4
     action_scale = 0.25
     hip_roll_action_scale_factor = 0.5
+    gait_frequency_hz = 1.4
+    gait_stance_fraction = 0.6
     # 실제 관절속도 constraint의 역할별 안전 한계 [rad/s].
     # actuator nominal limit(hip/thigh/calf=23/23/14)은 변경하지 않는다.
     hip_joint_vel_limit = 10.0
@@ -175,7 +177,7 @@ class B2LabFlatEnvCfg(DirectRLEnvCfg):
 
     # B2 proprio = ang_vel(3)+proj_grav(3)+cmd(3)+joint_pos(12)+joint_vel(12)+actions(12)+clock(4) = 49
     num_proprio = 49
-    num_history_len = 10
+    num_history_len = 20  # 50Hz에서 약 0.4초: 보행 주기(1/1.4초)의 절반 이상
     # B2 privileged = foot_contact(4)+dyn_fric(4)+act_stiff(12)+act_damp(12)+com_height(1) = 33
     num_privileged_obs = 33
     num_scandots = 100
@@ -234,6 +236,11 @@ class B2LabFlatEnvCfg(DirectRLEnvCfg):
 
     # terrain curriculum on/off. plane 지형이면 반드시 False, generator+curriculum 지형이면 True.
     terrain_curriculum = True
+    # 지령 추종 품질 기반 curriculum 문턱 (에피소드 평균 tracking_lin_vel 보상 ∈ [0,1]).
+    # up>down 히스테리시스로 레벨 진동 방지. tracking_sigma=0.15 기준 서버림(track_q≈0.2)은
+    # 확실히 강등, 잘 따라감(track_q≈0.9)은 승급되도록 잡음.
+    terrain_curriculum_up_threshold = 0.6    # 이보다 잘 따라가면 승급 (계단 추종이 구조적으로 낮아 0.8→0.6 완화)
+    terrain_curriculum_down_threshold = 0.2  # 이보다 못 따라가면 강등 (up=0.6과 밴드 0.2 유지해 레벨 churn 방지)
 
     # scene
     scene: InteractiveSceneCfg = InteractiveSceneCfg(num_envs=4096, env_spacing=4.0, replicate_physics=True)
@@ -305,39 +312,72 @@ class B2LabFlatEnvCfg(DirectRLEnvCfg):
 
     class rewards:
         class scales:
-            # unitree_rl_lab B2 기본 보행 설정
-            # tracking_lin_vel = 5.0
-            # tracking_ang_vel = 3.0
-            tracking_lin_vel = 10.0
+            # # # 평지보행
+            # tracking_lin_vel = 10.0
+            # tracking_ang_vel = 5.0
+            # alive = 5.0
+            # base_height = -50.0
+            # lin_vel_z = -6.0
+            # ang_vel_xy = -50.0  # ang_vel_xy = -10.0
+            # orientation = -50.0   # (구) pitch+roll 둘 다 지면법선 기준. 아래로 분리:
+            # # pitch_orientation = -10.0  # pitch만 지면과 평행(경사면 앞뒤 숙임 허용)
+            # # roll_orientation = -10.0   # roll만 절대(중력) 수평 유지
+            # torques = -1.0e-5
+            # dof_acc = -2.5e-7
+            # dof_vel = -1.0e-7
+            # action_rate = -0.01
+            # joint_deviation_from_default = -0.7
+            # action_smoothness_1 = -0.01
+            # action_smoothness_2 = -0.1
+            # contact_vel = -20.0
+            # swing_horizontal = -10.0
+            # stand_still = -5.0
+            # penalty_swing_foot_xy_vel = -10
+
+            # 험지보행
+            tracking_lin_vel = 20.0
             tracking_ang_vel = 5.0
-            alive = 5.0   # 생존 보너스: 일부러 넘어져 종료하는 suicide 방지. tracking 최대(10)보다 작게 유지(farming 방지). 치팅 지속 시 상향
-            base_height = -10.0
+            alive = 5.0
+            base_height = -20.0
             lin_vel_z = -6.0
             ang_vel_xy = -50.0  # ang_vel_xy = -10.0
-            # orientation = -50.0   # (구) pitch+roll 둘 다 지면법선 기준. 아래로 분리:
-            pitch_orientation = -10.0  # pitch만 지면과 평행(경사면 앞뒤 숙임 허용)
-            roll_orientation = -10.0   # roll만 절대(중력) 수평 유지
+            pitch_orientation = -30.0  # pitch만 지면과 평행(경사면 앞뒤 숙임 허용)
+            roll_orientation = -50.0   # roll만 절대(중력) 수평 유지
             torques = -1.0e-5
             dof_acc = -2.5e-7
             dof_vel = -1.0e-7
             action_rate = -0.01
-            joint_deviation_from_default = -0.7
-            # penalty_ang_vel = 0.0
+            joint_deviation_from_default = -0.5
             action_smoothness_1 = -0.01
             action_smoothness_2 = -0.1
             contact_vel = -10.0
-            swing_horizontal = -10.0
-            stand_still = -5.0
-            penalty_swing_foot_xy_vel = -10
+            liftoff_backward = -20.0
+            stand_still = -10.0
 
-        # 이전 값: tracking_sigma = 0.15
-        tracking_sigma = 0.15  # B2 reference std=sqrt(0.25)와 동일한 exp 분모
+        # 이전 값: tracking_sigma = 0.25
+        tracking_sigma = 0.25  # B2 reference std=sqrt(0.25)와 동일한 exp 분모
+        tracking_yaw_sigma = 0.15  # B2 reference std=sqrt(0.25)와 동일한 exp 분모
+        # contact_vel 전체 scale에 성분별 weight를 곱한다. 초기 유효 가중치는 각각 -10.
+        contact_vel_vertical_sigma = 0.01  # 하강 속도 억제 높이 폭 [m]
+        contact_vel_vertical_weight = 1.0
+        contact_vel_horizontal_sigma = 0.04  # 수평 속도 억제 높이 폭 [m]
+        contact_vel_horizontal_sigma_stumble = 0.10
+        contact_vel_horizontal_weight = 1.0
+        contact_vel_horizontal_hold_s = 1.0  # 한 발이 걸리면 모든 발의 수평 sigma 확대 유지 [s]
+        # 매 스윙 초반: 월드 수평면에서 명령 진행 방향 반대의 속도 추종.
+        liftoff_backward_speed = 0.15  # [m/s]
+        liftoff_backward_phase_end = 0.30  # 스윙 초반 30%, sin² 가중치로 시작/끝 완화
+        # 수평 접촉력 > stumble_ratio·|수직 접촉력| 인 접촉 발을 '걸림'으로 판정.
+        # ratio↑일수록 더 확실한 충돌만 벌(오탐↓). 경사 tan≈0.7 대비 여유 두려면 2.0 이상 권장.
+        stumble_ratio = 2.0
         sigma_rew_neg = 0.02
         reward_container_name = "B2quadReward"
         kappa_gait_probs = 0.07
 
     class costs:
         cost_container_name = "B2quadCost"
+        # c5 전용 착지 기준: 접촉력 이력 중 월드 +z 힘이 이 값을 넘으면 지지 접촉.
+        gait_contact_force_z_threshold = 1.0  # [N], 기존 접촉 임계값 유지
 
         class scales:
             c1com_height = 1.0        # 0
@@ -357,8 +397,8 @@ class B2LabFlatEnvCfg(DirectRLEnvCfg):
         zero_command_threshold = 0.05
 
         class ranges:
-            lin_vel_x = [-0.5, 0.5]  # min max [m/s]
-            lin_vel_y = [-0.3, 0.3]   # min max [m/s]
+            lin_vel_x = [-1.0, 1.0]  # min max [m/s]
+            lin_vel_y = [-0.5, 0.5]   # min max [m/s]
             ang_vel_yaw = [-0.5, 0.5]    # min max [rad/s]
 
             heading = [-3.14, 3.14]    # min max [rad/s] # heading 모드용으로 넓게 설정

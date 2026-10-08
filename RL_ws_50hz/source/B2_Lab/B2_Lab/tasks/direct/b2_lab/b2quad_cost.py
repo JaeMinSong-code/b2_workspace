@@ -112,9 +112,13 @@ class B2quadCost:
     def _cost_c5gait_pattern(self):
         # desired_contact_states는 이미 smooth([0,1])하게 0.5를 통과함(_step_contact_targets).
         desired = self.env.desired_contact_states  # [num_envs, 4]
-        actual = self.env.foot_contact_state.float()  # [num_envs, 4]
+        # 월드 +z 지지력만 착지로 인정한다. 수평 라이저 접촉이나 아래로 누르는
+        # 힘은 제외하며, 기존 접촉 판정과 같이 센서 이력의 최대값을 사용한다.
+        forces_w = self.env._contact_sensor.data.net_forces_w_history
+        foot_force_z = forces_w[:, :, self.env._feet_ids_contact, 2].amax(dim=1)
+        actual = (foot_force_z > self.env.cfg.costs.gait_contact_force_z_threshold).float()
 
-        # --- [현재] relu deadband 버전 ---
+        # --- [대안] relu deadband 버전 ---
         # 전환 경계(desired≈0.5)에서 penalty=0(deadband). swing↔stance 경계의 애매한 접촉엔 벌 안 줌.
         # 장점: 경계 토글 완화. 단점: 전환 구간 gait 정밀도가 느슨해져 뒤뚱거림 유발 가능.
         # ×2로 per-foot cost를 [0,1] 정규화(desired=0&접촉 또는 desired=1&미접촉에서 1.0).
@@ -125,7 +129,7 @@ class B2quadCost:
         # cost = foot_contact_cost.sum(dim=1) / 4.0
         # return cost
 
-        # --- [이전] linear blend 버전 (A/B용, 위 return 위로 올려 쓰면 됨) ---
+        # --- [현재] linear blend 버전 ---
         # deadband 없이 desired에 선형 비례. 전환 구간에서도 항상 벌점(desired=0.5면 상수 0.5)이라
         # gait 타이밍을 더 빡세게 강제 → 뒤뚱거림 적을 수 있음(대신 경계 토글엔 취약).
         cost = (desired * (1.0 - actual) + (1.0 - desired) * actual).sum(dim=1) / 4.0

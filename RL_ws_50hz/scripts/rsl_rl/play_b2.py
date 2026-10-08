@@ -186,8 +186,12 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     env_cfg.sim.device = args_cli.device if args_cli.device is not None else env_cfg.sim.device
 
     ## Override terrain configuration for play
-    env_cfg.terrain.min_init_terrain_level = 1  # 추가 구현 필요
+    # PLAY level: 0=계단, 1=역계단, 2=박스, 3=러프, 4=경사, 5=역경사, 6=평지
+    # min=max=1: 역계단만 / min=2, max=4: 박스·러프·경사 중 환경별 무작위 선택
+    # min=max=6: 평지만 / min=0, max=6: 평지를 포함한 전체 지형
+    # 양 끝을 포함하며, 리셋 후에도 선택된 level 유지.
     env_cfg.terrain.terrain_generator = PLAY_TERRAINS_CFG
+    env_cfg.terrain.min_init_terrain_level = 1  # [min,max] 범위로 초기 레벨 고정 (env._setup_scene에서 구현)
     env_cfg.terrain.max_init_terrain_level = 1
     env_cfg.terrain_curriculum = False  # 평가 중 terrain level 진급 끔
 
@@ -199,6 +203,20 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     # env_cfg.terrain.terrain_generator = STL_TERRAINS_CFG
     # env_cfg.terrain.max_init_terrain_level = 0
     # env_cfg.terrain_curriculum = False  # 평가 중 terrain level 진급 끔
+
+    if env_cfg.terrain.terrain_generator.class_type is PLAY_TERRAINS_CFG.class_type:
+        min_level = env_cfg.terrain.min_init_terrain_level
+        max_level = env_cfg.terrain.max_init_terrain_level
+        last_level = env_cfg.terrain.terrain_generator.num_rows - 1
+        if (
+            type(min_level) is not int
+            or type(max_level) is not int
+            or not 0 <= min_level <= max_level <= last_level
+        ):
+            raise ValueError(
+                f"PLAY terrain levels must be integers satisfying 0 <= min <= max <= {last_level}; "
+                f"got min={min_level!r}, max={max_level!r}."
+            )
 
     # env_cfg.debug_viz = True
     # env_cfg.foot_scanner_HR.debug_vis = True

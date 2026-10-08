@@ -225,7 +225,7 @@ def _make_deployment_config(raw_env: object, env_cfg: object, checkpoint: Path) 
     history_length = int(raw_env.cfg.num_history_len)
     action_dim = int(raw_env.num_actions)
     input_dim = frame_dim * history_length
-    if frame_dim != 49 or history_length != 10 or action_dim != 12:
+    if frame_dim != 49 or history_length <= 0 or action_dim != 12:
         raise RuntimeError(
             "Unexpected B2 deployment dimensions: "
             f"frame={frame_dim}, history={history_length}, action={action_dim}"
@@ -288,10 +288,10 @@ def _make_deployment_config(raw_env: object, env_cfg: object, checkpoint: Path) 
             "use_default_offset": True,
         },
         "gait": {
-            "frequency_hz": 1.4,
+            "frequency_hz": float(raw_env.cfg.gait_frequency_hz),
             "phase_offsets": [0.0, 0.5, 0.5, 0.0],
             "foot_order": ["FL_foot", "FR_foot", "RL_foot", "RR_foot"],
-            "stance_duration": 0.6,
+            "stance_duration": float(raw_env.cfg.gait_stance_fraction),
             "zero_command_threshold": zero_threshold,
             "zero_hold_phase_threshold": 0.05,
         },

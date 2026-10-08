@@ -17,7 +17,7 @@ import numpy as np
 import trimesh
 
 import isaaclab.terrains as terrain_gen
-from isaaclab.terrains import TerrainGeneratorCfg
+from isaaclab.terrains import TerrainGenerator, TerrainGeneratorCfg
 from isaaclab.terrains.terrain_generator_cfg import SubTerrainBaseCfg
 from isaaclab.terrains.trimesh.utils import make_plane
 from isaaclab.utils import configclass
@@ -194,7 +194,8 @@ CURRICULUM_TERRAINS_CFG = TerrainGeneratorCfg(
         ),
         "pyramid_stairs": terrain_gen.MeshPyramidStairsTerrainCfg(
             proportion=0.4,
-            step_height_range=(0.05, 0.23),
+            # step_height_range=(0.05, 0.23),
+            step_height_range=(0.05, 0.26),
             step_width=0.3,
             platform_width=3.0,
             border_width=1.0,
@@ -202,7 +203,8 @@ CURRICULUM_TERRAINS_CFG = TerrainGeneratorCfg(
         ),
         "pyramid_stairs_inv": terrain_gen.MeshInvertedPyramidStairsTerrainCfg(
             proportion=0.4,
-            step_height_range=(0.05, 0.23),
+            # step_height_range=(0.05, 0.23),
+            step_height_range=(0.05, 0.26),
             step_width=0.3,
             platform_width=3.0,
             border_width=1.0,
@@ -221,28 +223,49 @@ CURRICULUM_TERRAINS_CFG = TerrainGeneratorCfg(
         #     proportion=0.3, slope_range=(0.0, 0.6), platform_width=2.0, border_width=0.25
         # ),
         # "hf_pyramid_slope": terrain_gen.HfPyramidSlopedTerrainCfg(
-        #     proportion=0.5, slope_range=(0.0, 0.4), platform_width=2.0, border_width=0.25
+        #     proportion=0.4, slope_range=(0.0, 0.4), platform_width=2.0, border_width=0.25
         # ),
         # "hf_pyramid_slope_inv": terrain_gen.HfInvertedPyramidSlopedTerrainCfg(
-        #     proportion=0.5, slope_range=(0.0, 0.4), platform_width=2.0, border_width=0.25
+        #     proportion=0.4, slope_range=(0.0, 0.4), platform_width=2.0, border_width=0.25
         # ),
     },
 )
 """row 방향으로 난이도가 상승하는 curriculum terrain 설정 (재구성본)."""
 
 
+class PlayTerrainGenerator(TerrainGenerator):
+    """PLAY 전용: sub_terrains 선언 순서대로 행(level)마다 한 종류를 배치한다.
+
+    curriculum=False로 사용하며 proportion은 무시한다. 같은 행의 각 열은
+    동일한 종류의 지형을 사용하되, 난이도는 difficulty_range에서 각각 추출한다.
+    """
+
+    def _generate_random_terrains(self):
+        if self.cfg.num_rows != len(self.cfg.sub_terrains):
+            raise ValueError(
+                "PLAY terrain requires one row per terrain type: "
+                f"num_rows={self.cfg.num_rows}, sub_terrains={len(self.cfg.sub_terrains)}."
+            )
+        for row, sub_cfg in enumerate(self.cfg.sub_terrains.values()):
+            for col in range(self.cfg.num_cols):
+                difficulty = self.np_rng.uniform(*self.cfg.difficulty_range)
+                mesh, origin = self._get_terrain_mesh(difficulty, sub_cfg)
+                self._add_sub_terrain(mesh, origin, row, col, sub_cfg)
+
+
 # ---------------------------------------------------------------------------
 # PLAY_TERRAINS_CFG
-#   play/평가 전용. CURRICULUM_TERRAINS_CFG 와 동일한 6종 지형을 쓰되,
-#   각 지형의 난이도 range 를 '중간대'로 좁혀(가장 쉬운·가장 어려운 극단 제외)
-#   "적당히 쉬운 ~ 적당히 어려운" 만 남긴다. grid 도 작게 줄여 생성/렌더 부담↓.
-#   curriculum=False → 각 타일이 좁힌 range 안에서 랜덤 난이도(중간대)로 생성.
+#   play/평가 전용. level(row)별 종류 고정, 각 행의 3개 타일은 난이도만 랜덤.
+#   0=계단, 1=역계단, 2=박스, 3=러프, 4=경사, 5=역경사, 6=평지.
+#   play_b2.py의 min/max_init_terrain_level로 선택한다(양 끝 포함).
+#   계단/박스/러프는 중간대 범위, 경사/역경사는 slope=0.4 고정.
 # ---------------------------------------------------------------------------
 PLAY_TERRAINS_CFG = TerrainGeneratorCfg(
+    class_type=PlayTerrainGenerator,
     size=(8.0, 8.0),          # 타일 크기는 유지(계단/플랫폼 형상 보존)
     border_width=20.0,
-    num_rows=3,               # 학습(10) 대비 축소
-    num_cols=6,               # 6종 각 1열 정도
+    num_rows=7,               # 각 level에 한 종류씩 (sub_terrains 선언 순서)
+    num_cols=3,               # 종류별 3개 타일, 총 21개
     horizontal_scale=0.1,
     vertical_scale=0.005,
     slope_threshold=0.75,
@@ -252,7 +275,7 @@ PLAY_TERRAINS_CFG = TerrainGeneratorCfg(
         # 계단 0.05~0.23 → 중간대 0.10~0.16
         "pyramid_stairs": terrain_gen.MeshPyramidStairsTerrainCfg(
             proportion=0.2,
-            step_height_range=(0.10, 0.16),
+            step_height_range=(0.18, 0.18),
             step_width=0.3,
             platform_width=3.0,
             border_width=1.0,
@@ -260,7 +283,7 @@ PLAY_TERRAINS_CFG = TerrainGeneratorCfg(
         ),
         "pyramid_stairs_inv": terrain_gen.MeshInvertedPyramidStairsTerrainCfg(
             proportion=0.2,
-            step_height_range=(0.10, 0.16),
+            step_height_range=(0.18, 0.18),
             step_width=0.3,
             platform_width=3.0,
             border_width=1.0,
@@ -274,16 +297,18 @@ PLAY_TERRAINS_CFG = TerrainGeneratorCfg(
         "random_rough": terrain_gen.HfRandomUniformTerrainCfg(
             proportion=0.2, noise_range=(0.04, 0.075), noise_step=0.02, border_width=0.25
         ),
-        # 경사 0.0~0.4 → 중간대 0.12~0.26
+        # 경사/역경사: slope=0.4 고정
         "hf_pyramid_slope": terrain_gen.HfPyramidSlopedTerrainCfg(
-            proportion=0.1, slope_range=(0.12, 0.26), platform_width=2.0, border_width=0.25
+            proportion=0.1, slope_range=(0.4, 0.4), platform_width=2.0, border_width=0.25
         ),
         "hf_pyramid_slope_inv": terrain_gen.HfInvertedPyramidSlopedTerrainCfg(
-            proportion=0.1, slope_range=(0.12, 0.26), platform_width=2.0, border_width=0.25
+            proportion=0.1, slope_range=(0.4, 0.4), platform_width=2.0, border_width=0.25
         ),
+        # level 6: 평지 (기존 level 0~5 순서 유지)
+        "flat": terrain_gen.MeshPlaneTerrainCfg(),
     },
 )
-"""play/평가 전용: 각 지형 난이도를 중간대로 좁힌 소형 mixed terrain."""
+"""play/평가 전용: level 0~6으로 종류를 선택하는 7행 × 3열 지형."""
 
 
 # ---------------------------------------------------------------------------

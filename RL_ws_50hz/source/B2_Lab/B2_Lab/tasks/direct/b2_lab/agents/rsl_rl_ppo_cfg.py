@@ -13,7 +13,7 @@ class B2LabFlatPPORunnerCfg(RslRlOnPolicyRunnerCfg):
     empirical_normalization: bool = False
     num_cost: int = 6
     clip_actions: float = 10.0
-    history_length: int = 10.0
+    history_length: int = 20
 
     policy = RslRlPpoActorCriticCfg(
         init_noise_std=1.0,
