@@ -17,16 +17,16 @@ class B2quadCost:
     #     return cost
 
     def _cost_c1com_height(self):
-        # foot workspace (base frame) 경계, 발 순서 [FL, FR, RL, RR] — B2 기립자세 기준
-        x_min = torch.tensor([0.10, 0.10, -0.60, -0.60], device=self.env.device).view(1, 4)
-        x_max = torch.tensor([0.60, 0.60, -0.10, -0.10], device=self.env.device).view(1, 4)
-        y_min = torch.tensor([0.05, -0.50, 0.05, -0.50], device=self.env.device).view(1, 4)
-        y_max = torch.tensor([0.50, -0.05, 0.50, -0.05], device=self.env.device).view(1, 4)
-
-        p = self.env.foot_pos_b  # [N, 4, 3] (body frame)
-        violation_xy = (
-            (p[..., 0] < x_min) | (p[..., 0] > x_max) | (p[..., 1] < y_min) | (p[..., 1] > y_max))  # [N, 4] bool
-        feet_violate = violation_xy.any(dim=1)  # [N] bool
+        # 발 XY 작업공간 제한 비활성: 계단에서 발 회수/뻗기를 제한하지 않는다.
+        # foot workspace (base frame), 순서 [FL, FR, RL, RR]
+        # x_min = torch.tensor([0.10, 0.10, -0.60, -0.60], device=self.env.device).view(1, 4)
+        # x_max = torch.tensor([0.60, 0.60, -0.10, -0.10], device=self.env.device).view(1, 4)
+        # y_min = torch.tensor([0.05, -0.50, 0.05, -0.50], device=self.env.device).view(1, 4)
+        # y_max = torch.tensor([0.50, -0.05, 0.50, -0.05], device=self.env.device).view(1, 4)
+        # p = self.env.foot_pos_b  # [N, 4, 3] (body frame)
+        # violation_xy = (
+        #     (p[..., 0] < x_min) | (p[..., 0] > x_max) | (p[..., 1] < y_min) | (p[..., 1] > y_max))
+        # feet_violate = violation_xy.any(dim=1)  # [N] bool
 
         # 2) CoM height constraint (B2 standing ~0.55)
         com_height = self.env.com_height.squeeze(-1)  # [N]
@@ -34,9 +34,10 @@ class B2quadCost:
         max_height = 0.65
         com_violate = (com_height < min_height) | (com_height > max_height)  # [N] bool
 
-        w_feet = 1.0
-        w_com = 1.0
-        cost = w_feet * feet_violate.float() + w_com * com_violate.float()  # [N] float
+        # w_feet = 1.0
+        w_com = 0.0
+        # cost = w_feet * feet_violate.float() + w_com * com_violate.float()
+        cost = w_com * com_violate.float()  # [N] float: 몸통 높이 제한만 유지
 
         return cost
 

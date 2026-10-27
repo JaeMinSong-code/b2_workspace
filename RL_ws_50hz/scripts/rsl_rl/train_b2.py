@@ -36,6 +36,7 @@ else:
     sys.path.insert(0, os.path.join(os.path.dirname(__file__), "../../source/rsl_rl_2.3.3"))
     print("[INFO] Using rsl_rl_2.3.3 library")
 
+from rsl_rl.algorithms import PPO
 from rsl_rl.runners import OnPolicyRunner
 from isaaclab.utils.assets import retrieve_file_path
 from isaaclab_tasks.utils import get_checkpoint_path
@@ -53,6 +54,14 @@ def main():
     agent_cfg = B2LabFlatPPORunnerCfg()
     agent_cfg.seed = args_cli.seed
     agent_cfg.max_iterations = args_cli.max_iterations
+    # Follow the PPO actually selected in algorithms/__init__.py.
+    history_encoder = (
+        args_cli.rsl_rl_type == "constraints"
+        and PPO.__module__.endswith(".ppo_historyencoder")
+    )
+    agent_cfg.experiment_name = f"b2_{args_cli.rsl_rl_type}"
+    if history_encoder:
+        agent_cfg.experiment_name += "_histencoder"
 
     # create environment configuration
     env_cfg = B2LabFlatEnvCfg()
@@ -61,9 +70,9 @@ def main():
     env = gym.make(args_cli.task, cfg=env_cfg)
     env = RslRlVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
 
-    # 로그 디렉토리에 사용된 라이브러리 정보 포함
-    lib_type = args_cli.rsl_rl_type
-    log_root_path = os.path.abspath(os.path.join("logs", "rsl_rl", f"b2_{lib_type}"))
+    # Save and resume within the selected network's experiment directory.
+    log_root_path = os.path.abspath(os.path.join("logs", "rsl_rl", agent_cfg.experiment_name))
+    print(f"[INFO] Experiment log directory: {log_root_path}")
 
     # --resume 시 이어서 학습할 checkpoint 경로를 새 log_dir 생성 전에 먼저 확정한다.
     # (새 run 폴더를 먼저 만들면 그 빈 폴더가 '최신 run'으로 잡혀 검색이 실패함)

@@ -1,0 +1,3 @@
+profile: modes
+biped_actor: null
+resume: /home/js/b2_workspace/RL_ws_flip/scripts/rsl_rl/logs/rsl_rl/b2_modes_multi_critic/2026-10-23_10-53-50_787210/model_55300.pt

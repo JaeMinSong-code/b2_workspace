@@ -186,8 +186,8 @@ class B2LabFlatEnvCfg(DirectRLEnvCfg):
     num_priv_encoder_latent = 32
     num_height_encoder_latent = 96
     num_critic_obs = num_proprio + num_vel_latent + num_privileged_obs + num_scandots
-    num_actor_obs = num_proprio + num_vel_latent + num_cenet_latent
-    # num_actor_obs = num_proprio + num_vel_latent + num_priv_encoder_latent
+    # num_actor_obs = num_proprio + num_vel_latent + num_cenet_latent
+    num_actor_obs = num_proprio + num_vel_latent + num_priv_encoder_latent
     # target_height : B2 standing CoM height
     target_height = 0.55
 
@@ -231,7 +231,7 @@ class B2LabFlatEnvCfg(DirectRLEnvCfg):
             static_friction=1.0,
             dynamic_friction=1.0,
         ),
-        debug_vis=False,
+        debug_vis=True,
     )
 
     # terrain curriculum on/off. plane 지형이면 반드시 False, generator+curriculum 지형이면 True.
@@ -313,12 +313,12 @@ class B2LabFlatEnvCfg(DirectRLEnvCfg):
     class rewards:
         class scales:
             # # # 평지보행
-            # tracking_lin_vel = 10.0
+            # tracking_lin_vel = 20.0
             # tracking_ang_vel = 5.0
             # alive = 5.0
-            # base_height = -50.0
-            # lin_vel_z = -6.0
-            # ang_vel_xy = -50.0  # ang_vel_xy = -10.0
+            # base_height = -10.0
+            # lin_vel_z = -20.0  # lin_vel_z = -6.0
+            # ang_vel_xy = -20.0  # ang_vel_xy = -10.0
             # orientation = -50.0   # (구) pitch+roll 둘 다 지면법선 기준. 아래로 분리:
             # # pitch_orientation = -10.0  # pitch만 지면과 평행(경사면 앞뒤 숙임 허용)
             # # roll_orientation = -10.0   # roll만 절대(중력) 수평 유지
@@ -329,20 +329,20 @@ class B2LabFlatEnvCfg(DirectRLEnvCfg):
             # joint_deviation_from_default = -0.7
             # action_smoothness_1 = -0.01
             # action_smoothness_2 = -0.1
-            # contact_vel = -20.0
-            # swing_horizontal = -10.0
-            # stand_still = -5.0
-            # penalty_swing_foot_xy_vel = -10
+            # contact_vel = -10.0
+            # # swing_horizontal = -5.0
+            # stand_still = -10.0
+            # # penalty_swing_foot_xy_vel = -5
 
             # 험지보행
             tracking_lin_vel = 20.0
             tracking_ang_vel = 5.0
-            alive = 5.0
+            # alive = 5.0
             base_height = -20.0
             lin_vel_z = -6.0
-            ang_vel_xy = -50.0  # ang_vel_xy = -10.0
-            pitch_orientation = -30.0  # pitch만 지면과 평행(경사면 앞뒤 숙임 허용)
-            roll_orientation = -50.0   # roll만 절대(중력) 수평 유지
+            ang_vel_xy = -20.0  # 계단 몸통 회전 허용 확대: 기존 -50에서 완화
+            terrain_orientation = -50.0  # flat: roll/pitch -50; 비평지: roll만 -10
+            com_shift = -1.0  # 계단 상승/하강 시 지지발 기준 작은 CoM 이동 유도
             torques = -1.0e-5
             dof_acc = -2.5e-7
             dof_vel = -1.0e-7
@@ -356,7 +356,15 @@ class B2LabFlatEnvCfg(DirectRLEnvCfg):
 
         # 이전 값: tracking_sigma = 0.25
         tracking_sigma = 0.25  # B2 reference std=sqrt(0.25)와 동일한 exp 분모
-        tracking_yaw_sigma = 0.15  # B2 reference std=sqrt(0.25)와 동일한 exp 분모
+        tracking_yaw_sigma = 0.25  # B2 reference std=sqrt(0.25)와 동일한 exp 분모
+        terrain_orientation_nonflat_roll_weight = 0.2  # -50 × 0.2 = -10
+        com_shift_max_distance = 0.03  # 지지발 중심 대비 진행 방향 목표 [m]
+        com_shift_deadband = 0.01  # 목표 오차 허용폭 [m]
+        com_shift_sigma = 0.05  # 비용 1-exp(-(오차/sigma)^2)의 폭 [m]
+        com_shift_slope_min = 0.05  # 명령 방향 dz/distance; 이하면 보조항 비활성
+        com_shift_slope_full = 0.30  # 이 경사부터 최대 목표 이동
+        com_shift_filter_tau = 0.1  # 지지발 중심 저역통과 필터 시정수 [s]
+        com_shift_contact_force_z = 1.0  # 최신 world +z 힘 기준 지지발 [N]
         # contact_vel 전체 scale에 성분별 weight를 곱한다. 초기 유효 가중치는 각각 -10.
         contact_vel_vertical_sigma = 0.01  # 하강 속도 억제 높이 폭 [m]
         contact_vel_vertical_weight = 1.0

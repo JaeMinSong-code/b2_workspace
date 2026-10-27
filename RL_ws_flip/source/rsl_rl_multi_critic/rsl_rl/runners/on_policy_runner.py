@@ -161,9 +161,13 @@ class OnPolicyRunner:
 
         ep_string = ""
         if locs["ep_infos"]:
-            for key in locs["ep_infos"][0]:
+            # Episode summaries are sparse; per-step diagnostics may coexist.
+            keys = dict.fromkeys(key for info in locs["ep_infos"] for key in info)
+            for key in keys:
                 infotensor = torch.tensor([], device=self.device)
                 for ep_info in locs["ep_infos"]:
+                    if key not in ep_info:
+                        continue
                     v = ep_info[key]
                     if not isinstance(v, torch.Tensor):
                         v = torch.Tensor([v])

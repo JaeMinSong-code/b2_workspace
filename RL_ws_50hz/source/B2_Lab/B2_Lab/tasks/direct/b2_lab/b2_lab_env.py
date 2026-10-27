@@ -7,6 +7,8 @@ from isaaclab.envs import DirectRLEnv
 from isaaclab.envs.common import VecEnvStepReturn
 from isaaclab.sensors import ContactSensor, RayCaster
 from .b2_lab_env_cfg import B2LabFlatEnvCfg
+from .terrain_posture import terrain_kind_grid
+from B2_Lab.terrains.custom_terrains import PlayTerrainGenerator
 import numpy as np
 from isaaclab.utils.math import quat_apply_inverse, quat_apply, wrap_to_pi, quat_apply_yaw
 import omni.usd
@@ -52,6 +54,14 @@ class B2LabEnv(DirectRLEnv):
         self.cfg.terrain.num_envs = self.scene.cfg.num_envs
         self.cfg.terrain.env_spacing = self.scene.cfg.env_spacing
         self._terrain = self.cfg.terrain.class_type(self.cfg.terrain)
+        # Tile labels follow generation layout, not a transient local slope.
+        generator = self.cfg.terrain.terrain_generator
+        self.terrain_kind_grid = None
+        if self.cfg.terrain.terrain_type == "generator":
+            kinds = terrain_kind_grid(
+                generator, by_row=issubclass(generator.class_type, PlayTerrainGenerator)
+            )
+            self.terrain_kind_grid = torch.as_tensor(kinds, device=self.device, dtype=torch.long)
         # min_init_terrain_level: IsaacLab TerrainImporter 는 초기 레벨을 [0, max_init] 에서만
         # 샘플한다(하한 0 고정). cfg.terrain.min_init_terrain_level 를 주면 생성 직후
         # terrain_levels 를 [min, max] 범위로 다시 샘플하고 env_origins 를 재계산한다.
@@ -114,22 +124,22 @@ class B2LabEnv(DirectRLEnv):
         # 발이 몸통 진행방향과 다르게 움직이는 성분만 남긴다.
         self.foot_rel_velocities_b = self.foot_velocities_b - self._robot.data.root_lin_vel_b.unsqueeze(1)  # [num_envs, 4, 3]
 
-        # Contact force 처리
-        net_contact_forces = self._contact_sensor.data.net_forces_w_history
-        foot_forces_norm = torch.norm(net_contact_forces[:, :, self._feet_ids_contact], dim=-1)  # [num_envs, history_len, 4]
-        max_foot_forces, _ = torch.max(foot_forces_norm, dim=1)  # [num_envs, 4] - history에서 최대값
-        self.foot_force = net_contact_forces[:, -1, self._feet_ids_contact, :]
-        self.foot_contact_state = max_foot_forces > 1.0
-
-        # Contact time 업데이트
-        contact_mask = self.foot_contact_state
-        self.foot_contact_time = torch.where(
-            contact_mask,
-            self.foot_contact_time + self.dt,  # 접촉 중이면 시간 증가
-            torch.zeros_like(self.foot_contact_time),  # 떨어지면 리셋
-        )
         env_ids = (self.episode_length_buf % int(self.cfg.commands.resampling_time / self.dt) == 0).nonzero(as_tuple=False).flatten()
         self._resample_commands(env_ids)
+
+    def _update_foot_contacts(self):
+        # 물리 계산 후 갱신. history[0]이 최신이고 [-1]은 가장 오래된 샘플이다.
+        data = self._contact_sensor.data
+        self.foot_force = data.net_forces_w[:, self._feet_ids_contact, :]
+        foot_forces_norm = torch.linalg.vector_norm(
+            data.net_forces_w_history[:, :, self._feet_ids_contact], dim=-1
+        )
+        self.foot_contact_state = foot_forces_norm.amax(dim=1) > 1.0
+        self.foot_contact_time = torch.where(
+            self.foot_contact_state,
+            self.foot_contact_time + self.dt,
+            torch.zeros_like(self.foot_contact_time),
+        )
 
     def _post_physics_step(self):
         self.last_last_joint_pos_target[:] = self.last_joint_pos_target[:]
@@ -141,8 +151,8 @@ class B2LabEnv(DirectRLEnv):
     def _apply_action(self):
         self._robot.set_joint_position_target(self._processed_actions, env_ids=self._robot._ALL_INDICES)
 
-    def _get_observations(self) -> dict:
-        self._step_contact_targets()
+    def _update_height_measurements(self):
+        # 보상 직전에도 호출한다. 관측/history/보행 위상을 진행시키지 않고 높이만 갱신.
         height_data = (
             self._height_scanner.data.pos_w[:, 2].unsqueeze(1)
             - self._height_scanner.data.ray_hits_w[..., 2]
@@ -161,6 +171,12 @@ class B2LabEnv(DirectRLEnv):
             max_clearance=0.55,
             clip_range=(-1.0, 1.0),
         )
+        return height_data
+
+    def _get_observations(self) -> dict:
+        self._step_contact_targets()
+        # 리셋 직후 관측도 새 pose와 ray hit로 계산한다.
+        height_data = self._update_height_measurements()
         obs = torch.cat(
             [
                 self._robot.data.root_ang_vel_b * 0.25,                       # 3
@@ -275,15 +291,17 @@ class B2LabEnv(DirectRLEnv):
             self._update_terrain_levels(env_ids)
         self._robot.reset(env_ids)
         super()._reset_idx(env_ids)
-        # if len(env_ids) == self.num_envs:
-        #     m = int(self._max_episode_length)
-        #     self.episode_length_buf[:] = torch.randint_like(self.episode_length_buf, low=max(1, int(0.5 * m)), high=m)
+        if len(env_ids) == self.num_envs:
+            m = int(self._max_episode_length)
+            self.episode_length_buf[:] = torch.randint_like(self.episode_length_buf, low=max(1, int(0.5 * m)), high=m)
         self._actions[env_ids] = 0.0
         self.last_actions[env_ids] = 0.
         self.last_last_actions[env_ids] = 0.
         self.gait_indices[env_ids] = 0
         self.foot_contact_state[env_ids] = False
         self.swing_clearance_hold_steps[env_ids] = 0
+        self.swing_clearance_stumbled[env_ids] = False
+        self.reward_container.com_shift_guide.reset(env_ids)
         self.prev_foot_positions_mean[env_ids] = 0.0
         self.foot_velocity_mean[env_ids] = 0.0
         self.gait_types[env_ids] = torch.randint(0, 1, (len(env_ids),), device=self.device)
@@ -403,6 +421,7 @@ class B2LabEnv(DirectRLEnv):
             action = self._action_noise_model(action)
 
         self._pre_physics_step(action)
+        self.swing_clearance_stumbled.zero_()
         is_rendering = self.sim.has_gui() or self.sim.has_rtx_sensors()
 
         for _ in range(self.cfg.decimation):
@@ -415,6 +434,8 @@ class B2LabEnv(DirectRLEnv):
                 self.sim.render()
 
             self.scene.update(dt=self.physics_dt)
+            # history 길이(3)보다 decimation(4)이 길어도 첫 서브스텝 충돌을 놓치지 않는다.
+            self.reward_container.accumulate_swing_clearance_contact()
 
         self.episode_length_buf += 1
         self.common_step_counter += 1
@@ -422,6 +443,8 @@ class B2LabEnv(DirectRLEnv):
         self.reset_terminated[:], self.reset_time_outs[:] = self._get_dones()
         self.reset_buf = self.reset_terminated | self.reset_time_outs
 
+        self._update_foot_contacts()
+        self._update_height_measurements()
         self.compute_reward()
         self.compute_cost()
 
@@ -594,6 +617,7 @@ class B2LabEnv(DirectRLEnv):
         self.foot_force = torch.zeros(self.num_envs, 4, 3, device=self.device)
         # 발별이 아닌 로봇별 걸림 기억. 하나의 발이 걸리면 네 발에 공통 적용.
         self.swing_clearance_hold_steps = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
+        self.swing_clearance_stumbled = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         self.foot_contact_time = torch.zeros((self.num_envs, 4), device=self.device)
         self.zero_command = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         # 제로 커맨드 래치: 발별로 스윙 종료(stance 진입) 이후 1로 고정
@@ -636,6 +660,7 @@ class B2LabEnv(DirectRLEnv):
         if hasattr(self.cfg, 'rewards') and hasattr(self.cfg.rewards, 'reward_container_name'):
             container_name = self.cfg.rewards.reward_container_name
         self.reward_container = reward_containers[container_name](self)
+        self.reward_container.initialize_terrain_posture()
 
         for key in list(self.reward_scales.keys()):
             scale = self.reward_scales[key]
@@ -690,6 +715,7 @@ class B2LabEnv(DirectRLEnv):
 
     def compute_reward(self):
         self.reward_container.update_swing_clearance_hold()
+        self.reward_container.update_terrain_posture()
         self.rew_buf[:] = 0.
         self.rew_buf_pos[:] = 0.
         self.rew_buf_neg[:] = 0.

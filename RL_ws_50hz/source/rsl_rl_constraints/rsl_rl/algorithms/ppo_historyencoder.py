@@ -63,7 +63,7 @@ class PPO:
         # c4target_slew, c5gait_pattern, c6undesired_contact
         base_thresholds[4] = 0.15
 
-        self.con_thresholds = base_thresholds / (1.0 - gamma)  # Pre-normalize
+        self.con_thresholds = (base_thresholds / (1.0 - gamma)).to(device)  # Pre-normalize
 
         # PPO components
         self.actor = actor
@@ -74,7 +74,21 @@ class PPO:
         self.cost_critic.to(device)
 
         # Create optimizer
-        self.actor_optimizer = optim.Adam(self.actor.parameters(), lr=learning_rate)
+        # self.actor_optimizer = optim.Adam(self.actor.parameters(), lr=learning_rate)
+        self.aux_networks = aux_networks
+        self.aux_networks.to(self.device)
+        # Actor + history encoder는 PPO로 학습
+        self.actor_encoder_parameters = (
+            list(self.actor.parameters())
+            + list(self.aux_networks.privileged_encoder.parameters())
+        )
+        self.actor_optimizer = optim.Adam(
+            self.actor_encoder_parameters, lr=learning_rate
+        )
+        # 속도 추정기는 속도 정답으로만 학습
+        self.aux_networks_optimizer = optim.Adam(
+            self.aux_networks.velocity_estimator.parameters(), lr=1e-4
+        )
         self.reward_critic_optimizer = optim.Adam(
             self.reward_critic.parameters(), lr=learning_rate
         )
@@ -95,13 +109,6 @@ class PPO:
         self.lam = lam
         self.max_grad_norm = max_grad_norm
         self.use_clipped_value_loss = use_clipped_value_loss
-
-        # aux networks
-        self.aux_networks = aux_networks
-        self.aux_networks.to(self.device)
-        self.aux_networks_optimizer = optim.Adam(
-            self.aux_networks.parameters(), lr=1e-4
-        )
 
     def init_storage(
         self,
@@ -185,14 +192,17 @@ class PPO:
 
         self.transition.dones = dones
         if "time_outs" in infos:
+            # Match CENet: reward bootstrap applies only to timeouts.
             self.transition.rewards += self.gamma * torch.squeeze(
                 self.transition.reward_values
                 * infos["time_outs"].unsqueeze(1).to(self.device),
                 1,
             )
+            # Cost bootstrap includes early terminations so ending the episode
+            # does not remove the estimated future constraint cost.
+            dones_mask = self.transition.dones.float().unsqueeze(1).to(self.device)
             self.transition.costs += self.gamma * torch.squeeze(
-                self.transition.cost_values
-                * infos["time_outs"].unsqueeze(1).to(self.device),
+                self.transition.cost_values * dones_mask,
                 1,
             )
 
@@ -213,7 +223,6 @@ class PPO:
         )
 
     def update(self):  # noqa: C901
-        torch.autograd.set_detect_anomaly(True)
         mean_value_loss = 0
         mean_cost_value_loss = 0
         mean_surrogate_loss = 0
@@ -223,6 +232,14 @@ class PPO:
         mean_vel_loss = 0
         mean_recon_loss = 0
         beta = 0.01
+
+        # Keep constraint activation and normalization fixed across all
+        # minibatches/epochs of this rollout, exactly as in PPO CENet.
+        rollout_cost_returns = self.storage.cost_targets.flatten(0, 1)
+        rollout_cost_advantages = self.storage.cost_advantages.flatten(0, 1)
+        con_vals = rollout_cost_returns.mean(dim=0)
+        rollout_cost_adv_mean = rollout_cost_advantages.mean(dim=0, keepdim=True)
+        rollout_cost_adv_std = rollout_cost_advantages.std(dim=0, keepdim=True)
 
         generator = self.storage.mini_batch_generator(
             self.num_mini_batches, self.num_learning_epochs
@@ -255,6 +272,22 @@ class PPO:
         ) in generator:
 
             original_batch_size = actor_obs_batch.shape[0]
+            # -- auxiliary_networks
+            # 1) Concurrent estimator networks
+            estimated_velocity_batch = self.aux_networks.infer_velocity(
+                velocity_estimator_obs_batch
+            )
+            history_latent_batch = self.aux_networks.infer_priv_latent(
+                priv_obs_batch
+            )
+            actor_obs_batch = torch.cat(
+                [
+                    prop_obs_batch,
+                    estimated_velocity_batch.detach(),
+                    history_latent_batch,
+                ],
+                dim=-1,
+            )
             # -- actor
             self.actor.act(actor_obs_batch, masks=masks_batch, hidden_states=hid_states_batch[0])
             actions_log_prob_batch = self.actor.get_actions_log_prob(actions_batch)
@@ -266,16 +299,7 @@ class PPO:
                 critic_obs_batch, masks=masks_batch, hidden_states=hid_states_batch[1]
             )
 
-            # -- auxiliary_networks
-            # 1) Concurrent estimator networks
-            estimated_velocity_batch = self.aux_networks.infer_velocity(
-                velocity_estimator_obs_batch
-            )
-            # privileged_encoder_batch = self.aux_networks.infer_priv_latent(
-            #     priv_obs_batch
-            # )
-            # # 2) VAE_networks
-            # cenet_out = self.aux_networks.cenet_forward_train(prop_obs_history_batch)            # Beta VAE loss
+
 
             # -- entropy
             # we only keep the entropy of the first augmentation (the original one)
@@ -360,13 +384,12 @@ class PPO:
             #################################################################################################### 
 
             # Surrogate loss
-            con_vals = cost_returns_batch.mean(dim=0)
             reward_advantages_batch -= reward_advantages_batch.mean(dim=0, keepdim=True)
             reduced_gaes_tensor = (reward_advantages_batch).sum(dim=-1)
             reduced_gaes_tensor /= reduced_gaes_tensor.std() + 1e-8
             cost_gaes_tensor = (
-                cost_advantages_batch - cost_advantages_batch.mean(dim=0, keepdim=True)
-            ) / (cost_advantages_batch.std(dim=0, keepdim=True) + 1e-8)
+                cost_advantages_batch - rollout_cost_adv_mean
+            ) / (rollout_cost_adv_std + 1e-8)
 
             # Apply constraint penalty like agent.py
             for cost_idx in range(self.num_cost):
@@ -388,14 +411,17 @@ class PPO:
             # Actor networks Gradient step
             self.actor_optimizer.zero_grad()
             actor_loss.backward()
-            nn.utils.clip_grad_norm_(self.actor.parameters(), self.max_grad_norm)
+            nn.utils.clip_grad_norm_(self.actor_encoder_parameters, self.max_grad_norm)
             self.actor_optimizer.step()
 
             # auxiliary_networks Gradient step
             # 1) Concurrent estimator Gradient step
             self.aux_networks_optimizer.zero_grad()
             velocity_estimator_loss.backward()
-            nn.utils.clip_grad_norm_(self.aux_networks.parameters(), self.max_grad_norm)
+            nn.utils.clip_grad_norm_(
+                self.aux_networks.velocity_estimator.parameters(),
+                self.max_grad_norm,
+            )
             self.aux_networks_optimizer.step()
             # # 1) VAW Gradient step
             # self.aux_networks_optimizer.zero_grad()

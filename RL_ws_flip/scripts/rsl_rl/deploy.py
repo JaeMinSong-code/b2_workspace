@@ -1,6 +1,14 @@
-"""Export a B2 CENet checkpoint as a self-contained deployment bundle."""
+"""Export modes bundles, or legacy B2 policies with --encoder history/cenet."""
 
 from __future__ import annotations
+
+# The modes actor needs no simulator or auxiliary estimator to export. Dispatch
+# before importing Isaac so this path also works while training owns the GPU.
+import sys
+if __name__ == "__main__" and any(arg == "--training_profile" or arg.startswith("--training_profile=") for arg in sys.argv[1:]):
+    from _support.modes_deploy import main as export_modes
+    export_modes()
+    raise SystemExit(0)
 
 import argparse
 import copy
@@ -28,7 +36,8 @@ _DEFAULT_LOG_ROOT = _SCRIPT_DIR / "logs" / "rsl_rl"
 _CHECKPOINT_PATTERN = re.compile(r"model_(\d+)\.pt$")
 
 
-parser = argparse.ArgumentParser(description="Export the B2 policy for pKIRO deployment.")
+parser = argparse.ArgumentParser(description="Export the B2 history-encoder policy for pKIRO deployment.")
+parser.add_argument("--encoder", choices=("history", "cenet"), default="history")
 parser.add_argument("--num_envs", type=int, default=1, help="Number of environments used to restore the policy.")
 parser.add_argument("--task", type=str, default="B2", help="Isaac Lab task name.")
 parser.add_argument("--output-dir", type=str, default=None, help="Deployment bundle directory.")
@@ -159,7 +168,13 @@ def _resolve_output_dir(checkpoint: Path) -> Path:
 
 
 class B2DeploymentPolicy(torch.nn.Module):
-    """Deterministic actor wrapper: history -> CENet means -> action mean."""
+    """Deterministic actor wrapper: history -> velocity/priv estimates -> action mean.
+
+    학습 경로(ppo_historyencoder.act)와 동일하게 velocity_estimator와
+    privileged_encoder를 proprio history 전체에 적용해 actor 입력을 구성한다.
+    두 estimator 모두 입력이 prop_obs_history(= frame_dim*history_length)이며,
+    출력은 각각 num_vel_latent / num_priv_encoder_latent 이다.
+    """
 
     def __init__(
         self,
@@ -170,9 +185,14 @@ class B2DeploymentPolicy(torch.nn.Module):
     ):
         super().__init__()
         self.actor = copy.deepcopy(actor.actor).cpu()
-        self.cenet_encoder = copy.deepcopy(auxiliary_networks.cenet_encoder).cpu()
-        self.cenet_mean_vel = copy.deepcopy(auxiliary_networks.cenet_mean_vel).cpu()
-        self.cenet_mean_latent = copy.deepcopy(auxiliary_networks.cenet_mean_latent).cpu()
+        if args_cli.encoder == "history":
+            self.velocity_estimator = copy.deepcopy(auxiliary_networks.velocity_estimator).cpu()
+            self.privileged_encoder = copy.deepcopy(auxiliary_networks.privileged_encoder).cpu()
+        else:
+            self.velocity_estimator = torch.nn.Sequential(
+                copy.deepcopy(auxiliary_networks.cenet_encoder), copy.deepcopy(auxiliary_networks.cenet_mean_vel)).cpu()
+            self.privileged_encoder = torch.nn.Sequential(
+                copy.deepcopy(auxiliary_networks.cenet_encoder), copy.deepcopy(auxiliary_networks.cenet_mean_latent)).cpu()
         self.frame_dim = int(frame_dim)
         self.history_length = int(history_length)
 
@@ -180,10 +200,9 @@ class B2DeploymentPolicy(torch.nn.Module):
         newest_start = (self.history_length - 1) * self.frame_dim
         newest_end = self.history_length * self.frame_dim
         prop_obs = prop_obs_history[:, newest_start:newest_end]
-        hidden = self.cenet_encoder(prop_obs_history)
-        velocity = self.cenet_mean_vel(hidden)
-        latent = self.cenet_mean_latent(hidden)
-        actor_obs = torch.cat([prop_obs, velocity, latent], dim=-1)
+        velocity = self.velocity_estimator(prop_obs_history)
+        priv_latent = self.privileged_encoder(prop_obs_history)
+        actor_obs = torch.cat([prop_obs, velocity, priv_latent], dim=-1)
         return self.actor(actor_obs)
 
 
@@ -244,6 +263,7 @@ def _make_deployment_config(raw_env: object, env_cfg: object, checkpoint: Path) 
     deployment = {
         "schema": "pkiro_b2_history_policy",
         "schema_version": 1,
+        "encoder": "history_encoder" if args_cli.encoder == "history" else "cenet",
         "source": {
             "checkpoint": str(checkpoint),
             "run": checkpoint.parent.name,
@@ -367,14 +387,20 @@ def _load_deployment_weights(runner: OnPolicyRunner, checkpoint: Path) -> None:
     auxiliary_result = runner.alg.aux_networks.load_state_dict(
         checkpoint_data["aux_net_state_dict"], strict=False
     )
-    if auxiliary_result.missing_keys:
+    # 배포에 실제로 쓰이는 head만 존재하면 충분하다. CENet 계열 파라미터는
+    # ppo_historyencoder 체크포인트에 없을 수 있으므로 missing 목록에서 제외한다.
+    required_prefixes = ("velocity_estimator.", "privileged_encoder.") if args_cli.encoder == "history" else ("cenet_encoder.", "cenet_mean_vel.", "cenet_mean_latent.")
+    missing_required = [
+        key for key in auxiliary_result.missing_keys if key.startswith(required_prefixes)
+    ]
+    if missing_required:
         raise RuntimeError(
-            "Checkpoint is missing CENet weights required for deployment: "
-            f"{auxiliary_result.missing_keys}"
+            "Checkpoint is missing selected encoder weights required for deployment: "
+            f"{missing_required}"
         )
     if auxiliary_result.unexpected_keys:
         print(
-            "[WARN] Ignoring unused legacy auxiliary weights: "
+            "[WARN] Ignoring unused auxiliary weights not needed for deployment: "
             f"{len(auxiliary_result.unexpected_keys)} tensors"
         )
 
@@ -467,6 +493,7 @@ def _export_bundle(
 
     print(f"[INFO] Checkpoint: {checkpoint}")
     print(f"[INFO] Deployment bundle: {output_dir}")
+    print(f"[INFO] Encoder: {args_cli.encoder}")
     print(f"[INFO] TorchScript parity: passed (max_abs_error={jit_error:.3e})")
     print(f"[INFO] ONNX parity: {onnx_status}")
     print(f"[INFO] Policy contract: input=[batch,{input_dim}], output=[batch,{output_dim}]")

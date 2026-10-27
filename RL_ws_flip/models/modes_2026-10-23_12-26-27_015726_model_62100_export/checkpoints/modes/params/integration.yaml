@@ -1,0 +1,4 @@
+distill_iterations: 2000
+anchor_coefficient: 1.0
+anchor_iterations: 2000
+evaluation_steps: 1500

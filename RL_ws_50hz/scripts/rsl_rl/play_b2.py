@@ -11,11 +11,15 @@ parser.add_argument("--task", type=str, default=None, help="Name of the task.")
 parser.add_argument("--real-time", action="store_true", default=False, help="Run in real-time, if possible.")
 parser.add_argument("--plot", action="store_true", default=False, help="Enable real-time plotting of robot data.")
 parser.add_argument("--convert_onnx", action="store_true", default=False, help="Convert loaded model to ONNX format after loading.")
+parser.add_argument("--history_encoder", action="store_true", default=False,
+                    help="Play a history-encoder policy using the velocity estimator and history latent instead of CENet.")
 parser.add_argument("--rsl_rl_type", type=str, default="constraints", choices=["original", "constraints"],
                     help="Choose RSL-RL library: 'original' for rsl_rl, 'constraints' for rsl_rl_constraints")
 cli_args.add_rsl_rl_args(parser)
 AppLauncher.add_app_launcher_args(parser)
 args_cli, hydra_args = parser.parse_known_args()
+if args_cli.history_encoder and args_cli.rsl_rl_type != "constraints":
+    parser.error("--history_encoder requires --rsl_rl_type constraints")
 if not hasattr(args_cli, "task") or args_cli.task is None:
     args_cli.task = "B2"
 if args_cli.num_envs is None:
@@ -97,12 +101,22 @@ def _find_logs_rsl_rl_dir(checkpoint_path: str) -> str:
     raise RuntimeError(f"Could not find '/logs/rsl_rl' in checkpoint_path: {checkpoint_path}")
 
 
+def _get_actor_obs(aux_networks, prop_obs, prop_obs_history, history_encoder=False):
+    if history_encoder:
+        velocity = aux_networks.infer_velocity(prop_obs_history)
+        latent = aux_networks.infer_priv_latent(prop_obs_history)
+    else:
+        velocity, latent = aux_networks.cenet_infer(prop_obs_history)
+    return torch.cat([prop_obs, velocity, latent], dim=-1)
+
+
 def export_policy_to_onnx(
     ppo_runner,
     env,
     checkpoint_path: str,
     filename="policy.onnx",
     opset_version=11,
+    history_encoder=False,
 ):
     print("[INFO]: Converting policy to ONNX format...")
 
@@ -138,9 +152,10 @@ def export_policy_to_onnx(
             def forward(self, prop_obs_history: torch.Tensor):
                 # prop_obs_history: [B, H*P] (flatten), newest = last block
                 prop_obs = prop_obs_history[:, (self.H - 1) * self.P : self.H * self.P]
-                v_hat, z_hat = self.aux_networks.cenet_infer(prop_obs_history)
-                actor_obs = torch.cat([prop_obs, v_hat, z_hat], dim=-1)
-                return self.actor(actor_obs)
+                actor_obs = _get_actor_obs(
+                    self.aux_networks, prop_obs, prop_obs_history, history_encoder
+                )
+                return self.actor.act_inference(actor_obs)
 
         wrapped_policy = PolicyWrapper(
             ppo_runner.alg.actor,
@@ -181,22 +196,23 @@ def export_policy_to_onnx(
 @hydra_task_config(args_cli.task, "rsl_rl_cfg_entry_point")
 def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agent_cfg: B2LabFlatPPORunnerCfg):
     agent_cfg = cli_args.update_rsl_rl_cfg(agent_cfg, args_cli)
-    agent_cfg.experiment_name = "b2_constraints"
+    agent_cfg.experiment_name = (
+        "b2_constraints_histencoder" if args_cli.history_encoder else "b2_constraints"
+    )
     env_cfg.scene.num_envs = args_cli.num_envs if args_cli.num_envs is not None else env_cfg.scene.num_envs
     env_cfg.sim.device = args_cli.device if args_cli.device is not None else env_cfg.sim.device
+    if args_cli.history_encoder:
+        env_cfg.num_actor_obs = (
+            env_cfg.num_proprio + env_cfg.num_vel_latent + env_cfg.num_priv_encoder_latent
+        )
 
-    ## Override terrain configuration for play
-    # PLAY level: 0=계단, 1=역계단, 2=박스, 3=러프, 4=경사, 5=역경사, 6=평지
-    # min=max=1: 역계단만 / min=2, max=4: 박스·러프·경사 중 환경별 무작위 선택
-    # min=max=6: 평지만 / min=0, max=6: 평지를 포함한 전체 지형
-    # 양 끝을 포함하며, 리셋 후에도 선택된 level 유지.
     env_cfg.terrain.terrain_generator = PLAY_TERRAINS_CFG
     env_cfg.terrain.min_init_terrain_level = 1  # [min,max] 범위로 초기 레벨 고정 (env._setup_scene에서 구현)
     env_cfg.terrain.max_init_terrain_level = 1
     env_cfg.terrain_curriculum = False  # 평가 중 terrain level 진급 끔
 
     # env_cfg.terrain.terrain_generator = CURRICULUM_TERRAINS_CFG
-    # env_cfg.terrain.max_init_terrain_level = 9   # 보고 싶은 난이도 레벨(0~9)
+    # env_cfg.terrain.max_init_terrain_level = 4   # 보고 싶은 난이도 레벨(0~9)
     # env_cfg.terrain_curriculum = False           # 평가 중 진급은 끔
 
     # env_cfg.terrain.terrain_type = "generator"
@@ -239,7 +255,9 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     env = RslRlVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
     print(f"[INFO]: Loading model checkpoint from: {resume_path}")
     ppo_runner = OnPolicyRunner(env, agent_cfg.to_dict(), log_dir=None, device=agent_cfg.device)
-    ppo_runner.load(resume_path)
+    ppo_runner.load(resume_path, load_optimizer=False)
+    ppo_runner.alg.aux_networks.eval()
+    print(f"[INFO]: Policy auxiliary network: {'history encoder' if args_cli.history_encoder else 'CENet'}")
     policy = ppo_runner.get_inference_policy(device=env.unwrapped.device)
     dt = env.unwrapped.step_dt
 
@@ -249,6 +267,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
             ppo_runner=ppo_runner,
             env=env,
             checkpoint_path=resume_path,
+            history_encoder=args_cli.history_encoder,
         )
 
     manual_commands = torch.tensor([0.5, 0.0, 0.0], device=env.unwrapped.device)
@@ -278,11 +297,10 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
             with torch.inference_mode():
                 prop_obs = obs_dict["observations"]["prop_obs"]
                 prop_obs_hist = obs_dict["observations"]["prop_obs_history"]
-                v_hat, z_hat = ppo_runner.alg.aux_networks.cenet_infer(prop_obs_hist)
-                actor_obs = torch.cat([prop_obs, v_hat, z_hat], dim=-1)
-                # priv_latent = ppo_runner.alg.aux_networks.infer_priv_latent(prop_obs_hist)
-                # velocity_latent = ppo_runner.alg.aux_networks.infer_velocity(prop_obs_hist)
-                # actor_obs = torch.cat([prop_obs, velocity_latent, priv_latent], dim=-1)
+                actor_obs = _get_actor_obs(
+                    ppo_runner.alg.aux_networks, prop_obs, prop_obs_hist,
+                    history_encoder=args_cli.history_encoder,
+                )
                 actions = policy(actor_obs)
                 _, _, _, _, obs_dict = env.step(actions)
 

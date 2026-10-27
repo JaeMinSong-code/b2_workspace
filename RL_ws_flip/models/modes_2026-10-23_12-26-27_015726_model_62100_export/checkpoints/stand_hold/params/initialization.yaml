@@ -1,0 +1,3 @@
+profile: stand_hold
+biped_actor: null
+resume: logs/rsl_rl/b2_stand_hold_multi_critic/2026-10-19_12-10-32/model_9999.pt

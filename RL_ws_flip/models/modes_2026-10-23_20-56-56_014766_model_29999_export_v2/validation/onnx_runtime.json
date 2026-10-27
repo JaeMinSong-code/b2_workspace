@@ -1,0 +1,18 @@
+{
+  "runtime": "1.23.2",
+  "provider": "CPUExecutionProvider",
+  "input_dim": 54,
+  "output_dim": 12,
+  "batches": {
+    "1": {
+      "max_abs_error": 4.76837158203125e-07
+    },
+    "4": {
+      "max_abs_error": 1.430511474609375e-06
+    },
+    "384": {
+      "max_abs_error": 7.62939453125e-06
+    }
+  },
+  "status": "passed"
+}

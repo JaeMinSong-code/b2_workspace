@@ -79,6 +79,8 @@ class PPOMultiCritic:
         self.schedule = schedule
         self.learning_rate = learning_rate
         self.normalize_advantage_per_mini_batch = normalize_advantage_per_mini_batch
+        # Optional frozen teacher regularizer. PPO rollouts remain student-only.
+        self.teacher_anchor = None
 
     def init_storage(self, training_type, num_envs, num_transitions_per_env, actor_obs_shape, critic_obs_shape, actions_shape):
         self.storage = RolloutStorageMultiCritic(
@@ -131,6 +133,7 @@ class PPOMultiCritic:
         mean_value_loss = 0
         mean_surrogate_loss = 0
         mean_entropy = 0
+        mean_teacher_loss = 0.0
 
         generator = self.storage.mini_batch_generator(self.num_mini_batches, self.num_learning_epochs)
         for (
@@ -212,6 +215,10 @@ class PPOMultiCritic:
             value_loss = value_loss / self.num_critics
 
             loss = surrogate_loss + self.value_loss_coef * value_loss - self.entropy_coef * entropy_batch.mean()
+            if self.teacher_anchor is not None:
+                teacher_loss = self.teacher_anchor.loss(obs_batch, mu_batch)
+                loss = loss + self.teacher_anchor.coefficient * teacher_loss
+                mean_teacher_loss += teacher_loss.detach().item()
 
             self.optimizer.zero_grad()
             loss.backward()
@@ -230,11 +237,16 @@ class PPOMultiCritic:
         mean_entropy /= num_updates
         self.storage.clear()
 
-        return {
+        result = {
             "value_function": mean_value_loss,
             "surrogate": mean_surrogate_loss,
             "entropy": mean_entropy,
         }
+        if self.teacher_anchor is not None:
+            result['teacher_mse'] = mean_teacher_loss / num_updates
+            result['teacher_coefficient'] = self.teacher_anchor.coefficient
+            self.teacher_anchor.updates += 1
+        return result
 
     def broadcast_parameters(self):
         model_params = [self.policy.state_dict()]

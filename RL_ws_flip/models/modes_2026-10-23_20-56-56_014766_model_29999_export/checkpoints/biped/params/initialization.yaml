@@ -1,0 +1,4 @@
+profile: biped
+biped_actor: null
+resume: null
+standing_states: /home/js/b2_workspace/RL_ws_flip/scripts/rsl_rl/logs/rsl_rl/b2_biped_walk_multi_critic/2026-10-23_17-34-39_268537/params/standing_states.pt

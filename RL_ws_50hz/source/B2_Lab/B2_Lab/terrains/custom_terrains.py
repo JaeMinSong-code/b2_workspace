@@ -230,7 +230,23 @@ CURRICULUM_TERRAINS_CFG = TerrainGeneratorCfg(
         # ),
     },
 )
-"""row 방향으로 난이도가 상승하는 curriculum terrain 설정 (재구성본)."""
+# """row 방향으로 난이도가 상승하는 curriculum terrain 설정 (재구성본)."""
+# CURRICULUM_TERRAINS_CFG = TerrainGeneratorCfg(
+#     size=(8.0, 8.0),
+#     border_width=20.0,
+#     num_rows=10,
+#     num_cols=20,
+#     horizontal_scale=0.1,
+#     vertical_scale=0.005,
+#     slope_threshold=0.75,
+#     use_cache=False,
+#     curriculum=True,
+#     sub_terrains={
+#         "random_rough": terrain_gen.HfRandomUniformTerrainCfg(
+#             proportion=0.2, noise_range=(0.02, 0.10), noise_step=0.02, border_width=0.25
+#         ),
+#     },
+# )
 
 
 class PlayTerrainGenerator(TerrainGenerator):
@@ -275,7 +291,7 @@ PLAY_TERRAINS_CFG = TerrainGeneratorCfg(
         # 계단 0.05~0.23 → 중간대 0.10~0.16
         "pyramid_stairs": terrain_gen.MeshPyramidStairsTerrainCfg(
             proportion=0.2,
-            step_height_range=(0.18, 0.18),
+            step_height_range=(0.15, 0.15),
             step_width=0.3,
             platform_width=3.0,
             border_width=1.0,
@@ -283,7 +299,7 @@ PLAY_TERRAINS_CFG = TerrainGeneratorCfg(
         ),
         "pyramid_stairs_inv": terrain_gen.MeshInvertedPyramidStairsTerrainCfg(
             proportion=0.2,
-            step_height_range=(0.18, 0.18),
+            step_height_range=(0.15, 0.15),
             step_width=0.3,
             platform_width=3.0,
             border_width=1.0,

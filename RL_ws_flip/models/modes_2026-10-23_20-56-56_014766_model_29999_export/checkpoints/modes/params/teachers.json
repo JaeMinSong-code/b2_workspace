@@ -1,0 +1,114 @@
+{
+  "version": 1,
+  "contract": {
+    "observation_contract": "b2-angular-gravity-relative-q-qd-last-action-mode-command-v1",
+    "joint_names": [
+      "FL_hip_joint",
+      "FR_hip_joint",
+      "RL_hip_joint",
+      "RR_hip_joint",
+      "FL_thigh_joint",
+      "FR_thigh_joint",
+      "RL_thigh_joint",
+      "RR_thigh_joint",
+      "FL_calf_joint",
+      "FR_calf_joint",
+      "RL_calf_joint",
+      "RR_calf_joint"
+    ],
+    "action_scale": 0.25,
+    "front_stand_hip": 0.6,
+    "front_stand_thigh": 0.3,
+    "front_stand_calf": -2.4,
+    "rear_stand_thigh": 2.39237,
+    "rear_stand_calf": -1.59216,
+    "policy_dt": 0.02,
+    "asset": "/home/js/b2_workspace/RL_ws_flip/source/B2_Lab/B2_Lab/robots/assets/B2/usd/b2_flatten.usd",
+    "default_joint_pos": {
+      "FL_hip_joint": 0.6,
+      "FR_hip_joint": -0.6,
+      "R[LR]_hip_joint": 0.0,
+      "F[LR]_thigh_joint": 0.3,
+      "F[LR]_calf_joint": -2.4,
+      "R[LR]_thigh_joint": 2.39237,
+      "R[LR]_calf_joint": -1.59216
+    },
+    "actuators": {
+      "legs": {
+        "joint_names_expr": [
+          ".*_hip_joint",
+          ".*_thigh_joint",
+          ".*_calf_joint"
+        ],
+        "effort_limit": {
+          ".*_hip_joint": 200.0,
+          ".*_thigh_joint": 200.0,
+          ".*_calf_joint": 320.0
+        },
+        "velocity_limit": {
+          ".*_hip_joint": 20.0,
+          ".*_thigh_joint": 20.0,
+          ".*_calf_joint": 12.0
+        },
+        "velocity_limit_sim": {
+          ".*_hip_joint": 20.0,
+          ".*_thigh_joint": 20.0,
+          ".*_calf_joint": 12.0
+        },
+        "stiffness": 160.0,
+        "damping": 5.0,
+        "min_delay": 0,
+        "max_delay": 5
+      }
+    },
+    "clip_actions": 100.0,
+    "normalization": false
+  },
+  "teachers": [
+    {
+      "mode": 1,
+      "profile": "stand_hold",
+      "source": "/home/js/b2_workspace/RL_ws_flip/scripts/rsl_rl/logs/rsl_rl/b2_stand_hold_multi_critic/2026-10-21_09-54-07/model_120700.pt",
+      "source_sha256": "b7005bba35dd1a3b913760cc124906709f3e43f0fcbea32b058f575a9ef96e0d",
+      "file": "teachers/stand_hold.pt",
+      "sha256": "65f16be15d4849a9f9c34f15ea9b5cb44cf30fcde960ee0d7e3e62f09a43fe66"
+    },
+    {
+      "mode": 2,
+      "profile": "biped",
+      "source": "/home/js/b2_workspace/RL_ws_flip/scripts/rsl_rl/logs/rsl_rl/b2_biped_walk_multi_critic/2026-10-23_17-34-39_268537/model_15800.pt",
+      "source_sha256": "63eb68eb42ecc5d9f4be5d65f54a73f3fd86009217fce64e1f1073b54b289b8e",
+      "file": "teachers/biped.pt",
+      "sha256": "ea5dc283ec8cde88f820eade98779e4d7aa7604cc2d2e99b2716378d5476d367"
+    },
+    {
+      "mode": 3,
+      "profile": "quad_return",
+      "source": "/home/js/b2_workspace/RL_ws_flip/scripts/rsl_rl/logs/rsl_rl/b2_quad_return_multi_critic/2026-10-22_21-59-35_339529/model_2500.pt",
+      "source_sha256": "968bc2dc31e31126bbeda36912145809aec826b7d4603021e0b2cad47152ee89",
+      "file": "teachers/quad_return.pt",
+      "sha256": "390bde335f090d8ee162d61e70112a3c7023b0d25519781a60201cbdf4cfcbc7"
+    }
+  ],
+  "gait": {
+    "gait_enabled": true,
+    "gait_period": 0.84,
+    "gait_height": 0.06,
+    "gait_height_mode": "minimum",
+    "gait_bias_ratio": 0.2,
+    "gait_smoothing": 0.1,
+    "gait_command_threshold": 0.01,
+    "gait_height_sigma": 0.05,
+    "gait_height_baseline": 0.4,
+    "gait_height_scale": 4.0,
+    "gait_contact_scale": 2.0,
+    "gait_swing_force_scale": -2.0,
+    "gait_stance_velocity_scale": -2.0,
+    "gait_flight_scale": -5.0,
+    "gait_slip_scale": -4.0
+  },
+  "bank": {
+    "file": "teachers/standing_states.pt",
+    "sha256": "4aae2b327a474a9d4b7a829d616542a8f056b267a60367be87a716693be7037d"
+  }
+}

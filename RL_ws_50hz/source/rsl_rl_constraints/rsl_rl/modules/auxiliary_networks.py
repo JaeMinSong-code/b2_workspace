@@ -42,57 +42,52 @@ class AuxiliaryNetworks(nn.Module):
         # # CENet만 사용 중 — 아래 estimator/encoder들은 ppo_historyencoder용.
         # # 파라미터가 checkpoint에 저장되지 않도록 주석 처리 (ppo_historyencoder로
         # # 되돌릴 때는 이 블록과 아래 infer_* 메서드들을 함께 복구할 것)
-        # self.velocity_estimator = build_mlp(
-        #     num_velocity_estimator_obs,
-        #     velocity_estimator_hidden_dims,
-        #     kwargs["velocity_estimator_output_dim"],
-        #     activation,
-        # )
-
-        # self.privileged_encoder = build_mlp(
-        #     num_priv_encoder_obs,
-        #     privileged_encoder_hidden_dims,
-        #     kwargs["priv_encoder_output_dim"],
-        #     activation,
-        # )
-
-        # self.height_encoder = build_mlp(
-        #     num_height_encoder_obs,
-        #     height_encoder_hidden_dims,
-        #     kwargs["height_encoder_output_dim"],
-        #     activation,
-        # )
-
-        self.cenet_v_dim = kwargs["velocity_estimator_output_dim"]
-        self.cenet_z_dim = cenet_z_dim
-        self.cenet_code_dim = self.cenet_v_dim + self.cenet_z_dim
-        self.cenet_in_dim = num_cenet_obs_history
-
-        self.cenet_encoder = build_mlp(
-            self.cenet_in_dim,
-            cenet_encoder_hidden_dims,
-            out_dim=None,
-            activation=activation,
-        )
-        enc_out_dim = cenet_encoder_hidden_dims[-1]
-
-        self.cenet_mean_vel = nn.Linear(enc_out_dim, self.cenet_v_dim)
-        # self.cenet_logvar_vel = nn.Linear(enc_out_dim, self.cenet_v_dim)
-
-        self.cenet_mean_latent = nn.Linear(enc_out_dim, self.cenet_z_dim)
-        self.cenet_logvar_latent = nn.Linear(enc_out_dim, self.cenet_z_dim)
-
-        self.cenet_decoder = build_mlp(
-            self.cenet_code_dim,
-            cenet_decoder_hidden_dims,
-            out_dim=num_cenet_obs,
-            activation=activation,
+        self.velocity_estimator = build_mlp(
+            num_velocity_estimator_obs,
+            velocity_estimator_hidden_dims,
+            kwargs["velocity_estimator_output_dim"],
+            activation,
         )
 
-        # print(f"velocity_estimator : {self.velocity_estimator}")
-        # print(f"privileged_encoder : {self.privileged_encoder}")
-        # print(f"height_encoder : {self.height_encoder}")
-        # print(f"cenet_encoder : {self.cenet_encoder}")
+        self.privileged_encoder = build_mlp(
+            num_priv_encoder_obs,
+            privileged_encoder_hidden_dims,
+            kwargs["priv_encoder_output_dim"],
+            activation,
+        )
+
+        self.height_encoder = build_mlp(
+            num_height_encoder_obs,
+            height_encoder_hidden_dims,
+            kwargs["height_encoder_output_dim"],
+            activation,
+        )
+
+        # self.cenet_v_dim = kwargs["velocity_estimator_output_dim"]
+        # self.cenet_z_dim = cenet_z_dim
+        # self.cenet_code_dim = self.cenet_v_dim + self.cenet_z_dim
+        # self.cenet_in_dim = num_cenet_obs_history
+
+        # self.cenet_encoder = build_mlp(
+        #     self.cenet_in_dim,
+        #     cenet_encoder_hidden_dims,
+        #     out_dim=None,
+        #     activation=activation,
+        # )
+        # enc_out_dim = cenet_encoder_hidden_dims[-1]
+
+        # self.cenet_mean_vel = nn.Linear(enc_out_dim, self.cenet_v_dim)
+        # # self.cenet_logvar_vel = nn.Linear(enc_out_dim, self.cenet_v_dim)
+
+        # self.cenet_mean_latent = nn.Linear(enc_out_dim, self.cenet_z_dim)
+        # self.cenet_logvar_latent = nn.Linear(enc_out_dim, self.cenet_z_dim)
+
+        # self.cenet_decoder = build_mlp(
+        #     self.cenet_code_dim,
+        #     cenet_decoder_hidden_dims,
+        #     out_dim=num_cenet_obs,
+        #     activation=activation,
+        # )
 
     @staticmethod
     # not used at the moment
@@ -108,20 +103,20 @@ class AuxiliaryNetworks(nn.Module):
     def forward(self):
         raise NotImplementedError
 
-    # @torch.jit.export
-    # def infer_priv_latent(self, obs_priv):
-    #     priv = obs_priv
-    #     return self.privileged_encoder(priv)
+    @torch.jit.export
+    def infer_priv_latent(self, obs_priv):
+        priv = obs_priv
+        return self.privileged_encoder(priv)
 
     # @torch.jit.export
     # def infer_height_latent(self, obs_heights):
     #     heights = obs_heights
     #     return self.height_encoder(heights)
 
-    # @torch.jit.export
-    # def infer_velocity(self, obs_velocity_estimator):
-    #     obs = obs_velocity_estimator
-    #     return self.velocity_estimator(obs)
+    @torch.jit.export
+    def infer_velocity(self, obs_velocity_estimator):
+        obs = obs_velocity_estimator
+        return self.velocity_estimator(obs)
 
     @staticmethod
     def _reparameterise(mean, logvar):

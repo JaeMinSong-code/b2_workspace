@@ -1,0 +1,32 @@
+{
+  "version": 1,
+  "source_profile": "stand_hold",
+  "source_checkpoint": "/home/js/b2_workspace/RL_ws_flip/scripts/rsl_rl/logs/rsl_rl/b2_stand_hold_multi_critic/2026-10-21_09-54-07/model_120700.pt",
+  "source_sha256": "b7005bba35dd1a3b913760cc124906709f3e43f0fcbea32b058f575a9ef96e0d",
+  "seed": 42,
+  "joint_names": [
+    "FL_hip_joint",
+    "FR_hip_joint",
+    "RL_hip_joint",
+    "RR_hip_joint",
+    "FL_thigh_joint",
+    "FR_thigh_joint",
+    "RL_thigh_joint",
+    "RR_thigh_joint",
+    "FL_calf_joint",
+    "FR_calf_joint",
+    "RL_calf_joint",
+    "RR_calf_joint"
+  ],
+  "step_dt": 0.02,
+  "criteria": {
+    "hold_s": 0.3,
+    "linear_speed": 0.2,
+    "angular_speed": 0.5,
+    "sample_period_s": 0.2,
+    "upright": 0.9,
+    "height": 0.75,
+    "clean_contact": true,
+    "rear_support": true
+  }
+}

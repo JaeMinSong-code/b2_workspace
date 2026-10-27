@@ -1,0 +1,39 @@
+experiment_name: b2_biped_walk_multi_critic
+num_steps_per_env: 24
+max_iterations: 300000
+save_interval: 100
+empirical_normalization: false
+logger: tensorboard
+clip_actions: 100.0
+policy:
+  class_name: ActorCriticMultiCritic
+  init_noise_std: 1.0
+  noise_std_type: scalar
+  actor_hidden_dims:
+  - 512
+  - 256
+  - 128
+  critic_hidden_dims:
+  - 512
+  - 256
+  - 128
+  activation: elu
+  list_of_critics:
+  - posture
+  - locomotion
+  - safety
+algorithm:
+  class_name: PPOMultiCritic
+  value_loss_coef: 1.0
+  use_clipped_value_loss: true
+  clip_param: 0.2
+  entropy_coef: 0.005
+  num_learning_epochs: 5
+  num_mini_batches: 4
+  learning_rate: 0.001
+  schedule: adaptive
+  gamma: 0.99
+  lam: 0.95
+  desired_kl: 0.01
+  max_grad_norm: 1.0
+  normalize_advantage_per_mini_batch: false

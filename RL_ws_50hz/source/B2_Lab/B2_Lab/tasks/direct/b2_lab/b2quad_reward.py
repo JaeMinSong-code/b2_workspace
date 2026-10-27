@@ -3,6 +3,7 @@ from math import ceil
 import torch
 
 from isaaclab.utils.math import quat_apply, quat_apply_inverse
+from .terrain_posture import FLAT, STAIRS, ComShiftGuide, terrain_orientation_cost
 
 class B2quadReward:
     def __init__(self, env):
@@ -11,21 +12,64 @@ class B2quadReward:
     def load_env(self, env):
         self.env = env
 
-    def update_swing_clearance_hold(self):
-        """한 발의 걸림을 로봇 전체에 기억. policy step마다 한 번 호출한다."""
-        forces = self.env.foot_force
+    def initialize_terrain_posture(self):
+        # DirectRLEnv's startup events have already randomized the link masses.
+        masses = self.env._robot.root_physx_view.get_masses().to(self.env.device)
+        self.com_shift_guide = ComShiftGuide(masses, self.env.dt, self.env.cfg.rewards)
+
+    def _terrain_kinds(self):
+        if self.env.terrain_kind_grid is None:  # ordinary plane terrain
+            return torch.full((self.env.num_envs,), FLAT, dtype=torch.long, device=self.env.device)
+        return self.env.terrain_kind_grid[
+            self.env._terrain.terrain_levels, self.env._terrain.terrain_types
+        ]
+
+    def update_terrain_posture(self):
+        command_b = torch.zeros_like(self.env._commands[:, :3])
+        command_b[:, :2] = self.env._commands[:, :2]
+        command_w = quat_apply(self.env._robot.data.root_quat_w, command_b)[:, :2]
+        valid = (self.env.episode_length_buf > 1) & ~self.env.reset_buf.bool()
+        self.com_shift_guide.update(
+            self.env._robot.data.body_com_pos_w,
+            self.env._robot.data.body_pos_w[:, self.env._feet_ids],
+            self.env._contact_sensor.data.net_forces_w[:, self.env._feet_ids_contact],
+            self.env._height_scanner.data.ray_hits_w,
+            command_w, self._terrain_kinds() == STAIRS, valid,
+            self.env.cfg.commands.zero_command_threshold,
+        )
+
+    def _reward_terrain_orientation(self):
+        # Scale -50: flat roll/pitch -50, nonflat roll -10, nonflat pitch free.
+        return terrain_orientation_cost(
+            self.env._robot.data.projected_gravity_b,
+            self._terrain_kinds() == FLAT,
+            self.env.cfg.rewards.terrain_orientation_nonflat_roll_weight,
+        )
+
+    def _reward_com_shift(self):
+        return self.com_shift_guide.cost
+
+    def accumulate_swing_clearance_contact(self):
+        """이번 제어 스텝의 모든 물리 서브스텝에서 순간 걸림을 누적한다."""
+        forces = self.env._contact_sensor.data.net_forces_w[:, self.env._feet_ids_contact]
         horizontal = torch.linalg.vector_norm(forces[..., :2], dim=-1)
         vertical = forces[..., 2].abs()
+        contact = torch.linalg.vector_norm(forces, dim=-1) > 1.0
+        stumble = (horizontal > self.env.cfg.rewards.stumble_ratio * vertical) & contact
+        self.env.swing_clearance_stumbled.logical_or_(stumble.any(dim=1))
+
+    def update_swing_clearance_hold(self):
+        """서브스텝 걸림을 소비. 1초 타이머는 policy step마다 한 번만 갱신한다."""
         cfg = self.env.cfg.rewards
-        stumble = (horizontal > cfg.stumble_ratio * vertical) & self.env.foot_contact_state
         valid = (self.env.episode_length_buf > 1) & (~self.env.reset_buf.bool())
-        triggered = stumble.any(dim=1) & valid
+        triggered = self.env.swing_clearance_stumbled & valid
         # 정수 step으로 유지하여 float 누적으로 인한 만료 시점 오차를 피한다.
         hold_steps = ceil(cfg.contact_vel_horizontal_hold_s / self.env.dt)
         remaining = self.env.swing_clearance_hold_steps
         remaining.sub_(1).clamp_min_(0)
         remaining[triggered] = hold_steps
         remaining[~valid] = 0
+        self.env.swing_clearance_stumbled.zero_()
 
     # ------------ reward functions ----------------
 
