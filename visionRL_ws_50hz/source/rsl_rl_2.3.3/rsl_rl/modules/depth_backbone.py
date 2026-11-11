@@ -78,6 +78,9 @@ class RecurrentDepthBackbone(nn.Module):
     ):
         super().__init__()
         act = resolve_nn_activation(activation)
+        self.depth_height = depth_height
+        self.depth_width = depth_width
+        self.depth_near, self.depth_far = 0.05, 2.0
         self.scandots_latent_dim = scandots_latent_dim
         self.rnn_hidden_dim = rnn_hidden_dim
 

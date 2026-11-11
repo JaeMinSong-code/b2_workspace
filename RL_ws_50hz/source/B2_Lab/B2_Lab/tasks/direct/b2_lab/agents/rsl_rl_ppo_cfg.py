@@ -4,6 +4,11 @@ from isaaclab_rl.rsl_rl import RslRlOnPolicyRunnerCfg, RslRlPpoActorCriticCfg, R
 
 
 @configclass
+class HistoryEncoderPPOCfg(RslRlPpoAlgorithmCfg):
+    height_loss_coef: float = 0.5  # 0 disables scan reconstruction (PPO-only ablation)
+
+
+@configclass
 class B2LabFlatPPORunnerCfg(RslRlOnPolicyRunnerCfg):
 
     experiment_name: str = "b2"
@@ -14,6 +19,9 @@ class B2LabFlatPPORunnerCfg(RslRlOnPolicyRunnerCfg):
     num_cost: int = 6
     clip_actions: float = 10.0
     history_length: int = 20
+    # Train/play/deploy explicitly set this from --history_encoder.
+    policy_architecture: str = "history_encoder"
+    cenet_latent_dim: int = 16
 
     policy = RslRlPpoActorCriticCfg(
         init_noise_std=1.0,
@@ -28,13 +36,14 @@ class B2LabFlatPPORunnerCfg(RslRlOnPolicyRunnerCfg):
         # privileged_encoder_hidden_dims=[64, 32],
         privileged_encoder_hidden_dims=[128, 64],
         height_encoder_hidden_dims=[80, 60],
+        height_decoder_hidden_dims=[64, 128],
         velocity_estimator_output_dim=3,
         priv_encoder_output_dim=32,
         height_encoder_output_dim=96,
         activation='elu'
     )
 
-    algorithm = RslRlPpoAlgorithmCfg(
+    algorithm = HistoryEncoderPPOCfg(
         value_loss_coef=1.0,
         use_clipped_value_loss=True,
         clip_param=0.2,

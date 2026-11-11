@@ -75,6 +75,7 @@ from B2_Lab.tasks.direct.b2_lab.agents.vecenv_wrapper import RslRlVecEnvWrapper
 from B2_Lab.tasks.direct.b2_lab.agents.rsl_rl_ppo_cfg import B2LabFlatPPORunnerCfg
 from exporter import export_policy_as_onnx
 from play_logger import PlayLogger
+from policy_architecture import configure_policy_architecture
 import isaaclab.sim as sim_utils
 from isaaclab.terrains import TerrainImporterCfg
 from B2_Lab.terrains import (
@@ -201,10 +202,8 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     )
     env_cfg.scene.num_envs = args_cli.num_envs if args_cli.num_envs is not None else env_cfg.scene.num_envs
     env_cfg.sim.device = args_cli.device if args_cli.device is not None else env_cfg.sim.device
-    if args_cli.history_encoder:
-        env_cfg.num_actor_obs = (
-            env_cfg.num_proprio + env_cfg.num_vel_latent + env_cfg.num_priv_encoder_latent
-        )
+    if args_cli.rsl_rl_type == "constraints":
+        configure_policy_architecture(env_cfg, agent_cfg, history_encoder=args_cli.history_encoder)
 
     env_cfg.terrain.terrain_generator = PLAY_TERRAINS_CFG
     env_cfg.terrain.min_init_terrain_level = 1  # [min,max] 범위로 초기 레벨 고정 (env._setup_scene에서 구현)
@@ -270,7 +269,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
             history_encoder=args_cli.history_encoder,
         )
 
-    manual_commands = torch.tensor([0.5, 0.0, 0.0], device=env.unwrapped.device)
+    manual_commands = torch.tensor([1.0, 0.0, 0.0], device=env.unwrapped.device)
     manual_vxy = torch.tensor([0.5, 0.0], device=env.unwrapped.device)
     manual_heading = torch.tensor([0.0], device=env.unwrapped.device)
     env.unwrapped._commands[:] = manual_commands.unsqueeze(0).repeat(env.unwrapped.num_envs, 1)

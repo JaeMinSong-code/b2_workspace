@@ -4,6 +4,7 @@ from datetime import datetime
 
 from isaaclab.app import AppLauncher
 import cli_args  # isort: skip
+from policy_architecture import configure_policy_architecture
 
 # add argparse arguments
 parser = argparse.ArgumentParser(description="Train B2 Lab with RSL-RL.")
@@ -11,12 +12,16 @@ parser.add_argument("--num_envs", type=int, default=4096, help="Number of enviro
 parser.add_argument("--task", type=str, default="B2", help="Name of the task.")
 parser.add_argument("--seed", type=int, default=42, help="Seed used for the environment")
 parser.add_argument("--max_iterations", type=int, default=50000, help="RL Policy training iterations.")
+parser.add_argument("--history_encoder", action="store_true",
+                    help="Train history encoder + scan reconstruction instead of the default CENet.")
 parser.add_argument("--rsl_rl_type", type=str, default="constraints", choices=["original", "constraints"],
                     help="Choose RSL-RL library: 'original' for rsl_rl, 'constraints' for rsl_rl_constraints")
 cli_args.add_rsl_rl_args(parser)
 # append AppLauncher cli args
 AppLauncher.add_app_launcher_args(parser)
 args_cli = parser.parse_args()
+if args_cli.history_encoder and args_cli.rsl_rl_type != "constraints":
+    parser.error("--history_encoder requires --rsl_rl_type constraints")
 if not hasattr(args_cli, "task") or args_cli.task is None:
     args_cli.task = "B2"
 # launch omniverse app
@@ -36,7 +41,6 @@ else:
     sys.path.insert(0, os.path.join(os.path.dirname(__file__), "../../source/rsl_rl_2.3.3"))
     print("[INFO] Using rsl_rl_2.3.3 library")
 
-from rsl_rl.algorithms import PPO
 from rsl_rl.runners import OnPolicyRunner
 from isaaclab.utils.assets import retrieve_file_path
 from isaaclab_tasks.utils import get_checkpoint_path
@@ -54,17 +58,16 @@ def main():
     agent_cfg = B2LabFlatPPORunnerCfg()
     agent_cfg.seed = args_cli.seed
     agent_cfg.max_iterations = args_cli.max_iterations
-    # Follow the PPO actually selected in algorithms/__init__.py.
-    history_encoder = (
-        args_cli.rsl_rl_type == "constraints"
-        and PPO.__module__.endswith(".ppo_historyencoder")
-    )
+    history_encoder = args_cli.history_encoder
     agent_cfg.experiment_name = f"b2_{args_cli.rsl_rl_type}"
     if history_encoder:
         agent_cfg.experiment_name += "_histencoder"
 
     # create environment configuration
     env_cfg = B2LabFlatEnvCfg()
+    if args_cli.rsl_rl_type == "constraints":
+        configure_policy_architecture(env_cfg, agent_cfg, history_encoder=history_encoder)
+        print(f"[INFO] Policy architecture: {agent_cfg.policy_architecture} (actor input: {env_cfg.num_actor_obs})")
     env_cfg.scene.num_envs = args_cli.num_envs
     env_cfg.seed = args_cli.seed
     env = gym.make(args_cli.task, cfg=env_cfg)

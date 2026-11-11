@@ -1,3 +1,5 @@
+"""Shared configuration for B2 parkour teacher and depth student."""
+
 import isaaclab.envs.mdp as mdp  # mdp: 강화학습 환경의 행동, 관찰, 보상 함수들
 import isaaclab.sim as sim_utils  # sim_utils: 시뮬레이션 관련 유틸리티 (물리, 재질 등)
 from isaaclab.assets import ArticulationCfg  # ArticulationCfg: 로봇 관절 시스템 설정
@@ -5,12 +7,13 @@ from isaaclab.envs import DirectRLEnvCfg  # DirectRLEnvCfg: 직접 강화학습 
 from isaaclab.managers import EventTermCfg as EventTerm  # EventTerm: 환경 랜덤화 이벤트 설정
 from isaaclab.managers import SceneEntityCfg
 from isaaclab.scene import InteractiveSceneCfg  # InteractiveSceneCfg: 다중 환경 씬 설정
-from isaaclab.sensors import ContactSensorCfg, RayCasterCfg, patterns  # ContactSensorCfg: 접촉 센서 설정, RayCasterCfg: 레이 캐스터 센서 설정
+from isaaclab.sensors import ContactSensorCfg, RayCasterCfg, TiledCameraCfg, patterns  # ContactSensorCfg: 접촉 센서 설정, RayCasterCfg: 레이 캐스터 센서 설정
 from isaaclab.sim import SimulationCfg
 from isaaclab.terrains import TerrainImporterCfg  # TerrainImporterCfg: 지형 생성 설정
 from isaaclab.utils import configclass
 from B2_Lab.robots.B2_robot import B2_CFG  # isort: skip
-from B2_Lab.terrains import ROUGH_TERRAINS_CFG, CUSTOM_TERRAINS_CFG, CURRICULUM_TERRAINS_CFG  # isort: skip
+from B2_Lab.terrains import CURRICULUM_TERRAINS_CFG  # isort: skip
+from B2_Lab.terrains import EXTREME_PARKOUR_TERRAINS_CFG, ExtremeParkourTerrainImporter  # isort: skip
 
 
 @configclass
@@ -73,58 +76,15 @@ class EventCfg:
         },
     )
 
-    # # Motor strength randomization (추가적인 actuator 변화)
-    # randomize_motor_strength = EventTerm(
-    #     func=mdp.randomize_actuator_gains,
-    #     mode="reset",  # 에피소드마다 변경
-    #     params={
-    #         "asset_cfg": SceneEntityCfg("robot", joint_names=".*"),
-    #         "stiffness_distribution_params": (0.9, 1.1),    # ±10% 변화 (에피소드마다)
-    #         "damping_distribution_params": (0.85, 1.15),    # ±15% 변화
-    #         "operation": "scale",
-    #     },
-    # )
-
 
 @configclass
-class B2LabFlatEnvCfg(DirectRLEnvCfg):
-
-    # env
+class B2LabEnvCfg(DirectRLEnvCfg):
     episode_length_s = 100.0
     decimation = 4
     action_scale = 0.25
     hip_roll_action_scale_factor = 0.5
     action_space = 12          # B2 : 12-DOF
-    observation_space = 49     # = num_proprio (B2)
     state_space = 0
-    # action_noise_model = True
-
-    # observation noise: 성분별 물리 단위 std (Gaussian, _init_buffers에서 obs scale을
-    # 곱해 scaled space 벡터로 변환). cmd/actions/clock은 내부 생성값이라 노이즈 없음.
-    # NoiseModelCfg 대신 직접 적용 — history에 push되기 전에 노이즈를 입혀
-    # CENet이 noisy history를 보고 학습하도록 함 (_get_observations 참조).
-    add_observation_noise = True
-
-    class noise_std:
-        ang_vel = 0.2     # rad/s  (IMU gyro)
-        gravity = 0.05    # 단위벡터 성분 (자세 추정 오차)
-        joint_pos = 0.01  # rad    (관절 엔코더)
-        joint_vel = 1.5   # rad/s  (엔코더 미분)
-
-    # B2 proprio = ang_vel(3)+proj_grav(3)+cmd(3)+joint_pos(12)+joint_vel(12)+actions(12)+clock(4) = 49
-    num_proprio = 49
-    num_history_len = 10
-    # B2 privileged = foot_contact(4)+dyn_fric(4)+act_stiff(12)+act_damp(12)+com_height(1) = 33
-    num_privileged_obs = 33
-    num_scandots = 100
-    num_vel_latent = 3
-    num_cenet_latent = 16
-    num_priv_encoder_latent = 32
-    num_height_encoder_latent = 96
-    num_critic_obs = num_proprio + num_vel_latent + num_privileged_obs + num_scandots
-    # num_actor_obs = num_proprio + num_vel_latent + num_cenet_latent
-    num_actor_obs = num_proprio + num_vel_latent + num_priv_encoder_latent
-    # target_height : B2 standing CoM height
     target_height = 0.55
 
     sim: SimulationCfg = SimulationCfg(
@@ -137,6 +97,14 @@ class B2LabFlatEnvCfg(DirectRLEnvCfg):
             static_friction=1.0,
             dynamic_friction=1.0,
             restitution=0.0,
+        ),
+        # Parkour terrain (1.6M-tri obstacle mesh) + 4096 envs produces far more contact
+        # patches than the PhysX default (163840). Raise the GPU buffers to avoid
+        # "Patch buffer overflow" errors, especially as the curriculum reaches harder tiles.
+        physx=sim_utils.PhysxCfg(
+            gpu_max_rigid_patch_count=2**22,          # 4.19M (default 163840)
+            gpu_found_lost_pairs_capacity=2**22,       # default 2**21
+            gpu_total_aggregate_pairs_capacity=2**22,  # default 2**21
         ),
     )
 
@@ -154,33 +122,16 @@ class B2LabFlatEnvCfg(DirectRLEnvCfg):
         debug_vis=False,
     )
 
-    # terrain = TerrainImporterCfg(
-    #     prim_path="/World/ground",
-    #     terrain_type="generator",
-    #     terrain_generator=CURRICULUM_TERRAINS_CFG,
-    #     # use_terrain_origins=True,
-    #     max_init_terrain_level=1,   # ✅ 처음엔 row 0~1까지만 스폰 (쉬운 구간)
-    #     # env_spacing은 use_terrain_origins=True면 보통 불필요
-    #     physics_material=sim_utils.RigidBodyMaterialCfg(
-    #         friction_combine_mode="multiply",
-    #         restitution_combine_mode="multiply",
-    #         static_friction=1.0,
-    #         dynamic_friction=1.0,
-    #     ),
-    #     debug_vis=False,
-    # )
-    # terrain curriculum on/off. plane 지형이면 반드시 False, generator+curriculum 지형이면 True.
-    terrain_curriculum = False
+    terrain_curriculum: bool = False
 
-    # scene
     scene: InteractiveSceneCfg = InteractiveSceneCfg(num_envs=4096, env_spacing=4.0, replicate_physics=True)
-    # events
+
     events: EventCfg = EventCfg()
-    # robot
+
     robot: ArticulationCfg = B2_CFG.replace(
         spawn=B2_CFG.spawn.replace(activate_contact_sensors=True)
     )
-    # B2 USD 는 평평한 계층 → 모든 body 가 /Robot/ 직속. 발도 base_link 밑이 아님.
+
     contact_sensor: ContactSensorCfg = ContactSensorCfg(
         prim_path="/World/envs/env_.*/Robot/.*",
         history_length=3,
@@ -188,7 +139,6 @@ class B2LabFlatEnvCfg(DirectRLEnvCfg):
         track_air_time=True
     )
 
-    # height scanner for terrain perception
     height_scanner = RayCasterCfg(
         prim_path="/World/envs/env_.*/Robot/base_link",
         ray_alignment='yaw',
@@ -196,7 +146,6 @@ class B2LabFlatEnvCfg(DirectRLEnvCfg):
         mesh_prim_paths=["/World/ground"],
     )
 
-    # foot scanner : 발 순서 [FL, FR, RL, RR] (find_bodies(".*foot.*") 순서와 일치)
     foot_scanner_FL = RayCasterCfg(
         prim_path="/World/envs/env_.*/Robot/FL_foot",
         ray_alignment="yaw",
@@ -236,86 +185,104 @@ class B2LabFlatEnvCfg(DirectRLEnvCfg):
         mesh_prim_paths=["/World/ground"],
         debug_vis=False,
     )
+
     debug_viz: bool = False
-    terrain_curriculum: bool = True
     foot_radius: float = 0.035
+    enable_depth: bool = False  # enabled explicitly for the vision student
+    num_proprio: int = 49
+    num_scandots: int = 121          # existing height scanner: 11x11 grid
+
+    num_priv_explicit: int = 3            # base linear velocity (explicit privileged)
+
+    num_privileged_obs: int = 33    # existing privileged_obs_buf (fric/gains/contact/com)
+
+    num_history_len: int = 10
+    num_observations: int = 49 + 121 + 3 + 33 + 10 * 49  # = 696
+    depth_width: int = 87
+    depth_height: int = 58
+    depth_near: float = 0.05
+    depth_far: float = 2.0
+
+    depth_camera: TiledCameraCfg = TiledCameraCfg(
+        prim_path="/World/envs/env_.*/Robot/base_link/front_depth_cam",
+        offset=TiledCameraCfg.OffsetCfg(
+            pos=(0.30, 0.0, 0.05),
+            rot=(0.9961947, 0.0, 0.0871557, 0.0),  # ~10 deg pitch-down about y (w,x,y,z)
+            convention="ros",
+        ),
+        data_types=["distance_to_image_plane"],
+        spawn=sim_utils.PinholeCameraCfg(
+            focal_length=12.0,
+            horizontal_aperture=22.78,   # ~87 deg HFOV with focal_length=12
+            clipping_range=(0.05, 2.0),
+        ),
+        width=87,
+        height=58,
+        update_period=0.0,  # refresh each control step; rendered only when RTX sensors active
+    )
+
+    class goals:
+        num_goals = 8              # waypoints per course (must match the terrain cfg)
+        spacing = 1.5              # plane fallback only: m between forward goals from spawn
+        next_goal_threshold = 0.4  # m xy-radius that starts the dwell timer (EP: 0.2 on Go1)
+        reach_goal_delay = 0.1     # s to dwell within the radius before advancing (EP)
 
     class rewards:
         class scales:
-            # 이전 45 kg 로봇 포팅 설정 (비교용으로 보존)
-            # tracking_lin_vel = 4.0
-            # tracking_foot_pos = 4.0
-            # tracking_lin_vel_LPF = 4.0  # 함수/LPF버퍼 삭제됨 — 다시 쓰려면 복구 필요
-            # base_height = -5.0
-            # tracking_ang_vel = 2.0
-            # penalty_ang_vel = -0.5
-            # lin_vel_z = -2.0
-            # ang_vel_xy = -5.0
-            # orientation = -25.0
-            # torques = -2.5e-4
-            # dof_acc = -2.5e-6
-            # dof_vel = -1e-3
-            # action_rate = -0.1
-            # action_smoothness_1 = -0.1
-            # action_smoothness_2 = -0.1
-            # joint_deviation_from_default = -0.1
-            # contact_vel = -2.5
-            # stand_still = -5.0
-            # no_slip_vel = -1.0
-
-            # unitree_rl_lab B2 기본 보행 설정
-            # tracking_lin_vel = 5.0
-            # tracking_ang_vel = 3.0
-            tracking_lin_vel = 10.0
-            tracking_ang_vel = 5.0
-            base_height = -50.0
-            lin_vel_z = -6.0
-            ang_vel_xy = -50.0  # ang_vel_xy = -10.0
-            # roll_orientation = -50.0
-            orientation = -50.0
-            torques = -1.0e-5
+            # task
+            tracking_goal_vel = 1.5
+            tracking_yaw = 0.5
+            # base regularization
+            lin_vel_z = -1.0
+            ang_vel_xy = -0.05
+            orientation = -1.0
+            # joint / actuation regularization
+            # Exact Extreme Parkour scales (chengxuxin/extreme-parkour, d2ffe27).
             dof_acc = -2.5e-7
-            dof_vel = -1.0e-7
-            action_rate = -0.01
-            joint_deviation_from_default = -0.7
-            # no_slip_vel = -1.5
-
-            # 기본 보행을 먼저 학습하기 위해 중복/커스텀 shaping은 비활성화
-            penalty_ang_vel = 0.0
-            action_smoothness_1 = 0.0
-            action_smoothness_2 = -0.1
-            contact_vel = -10.0
-            swing_horizontal = -10.0
-            stand_still = -5.0
-            penalty_swing_foot_xy_vel = -10
-
-        # 이전 값: tracking_sigma = 0.15
-        tracking_sigma = 0.25  # B2 reference std=sqrt(0.25)와 동일한 exp 분모
-        sigma_rew_neg = 0.02
-        reward_container_name = "B2quadReward"
+            torques = -1.0e-5
+            delta_torques = -1.0e-7
+            action_rate = -0.1
+            hip_pos = -0.5
+            dof_error = -0.04
+            # contact
+            collision = -10.0
+            feet_stumble = -1.0
+            feet_edge = -1.0
+        only_positive_rewards = False
+        tracking_sigma = 0.2
         kappa_gait_probs = 0.07
 
-    class costs:
-        cost_container_name = "B2quadCost"
-
-        class scales:
-            c1com_height = 1.0        # 0
-            c2dof_pos = 1.0           # 1
-            c3dof_vel = 1.0           # 2
-            # c4foot_clearance = 1.0
-            c5gait_pattern = 1.0      # 3
-            c6undesired_contact = 1.0  # 4
-
     class commands:
-        num_commands = 3  # default: lin_vel_x, lin_vel_y, ang_vel_yaw, heading (in heading mode ang_vel_yaw is recomputed from heading error)
-        resampling_time = 10.  # time before command are changed[s]
-        # resampling_time = 20.  # time before command are changed[s]
-        heading_command = False  # heading 명령어 사용 여부 (False면 ang_vel_yaw 명령어 사용)
-        zero_command_probability = 0.05
+        speed_range = [0.5, 1.5]  # forward speed (m/s)
+        resampling_time = 10.0
         zero_command_threshold = 0.05
+    observation_space = num_observations
 
-        class ranges:
-            lin_vel_x = [-1.0, 1.0]  # min max [m/s]
-            lin_vel_y = [-1.0, 1.0]   # min max [m/s]
-            ang_vel_yaw = [-1.0, 1.0]    # min max [rad/s]
-            heading = [-3.14, 3.14]    # min max [rad/s] # heading 모드용으로 넓게 설정
+
+@configclass
+class B2LabTerrainEnvCfg(B2LabEnvCfg):
+    """Parkour on the Extreme-Parkour obstacle terrain with difficulty curriculum.
+
+    Each course tile (hurdle / gap / step / flat) carries waypoint goals placed at its
+    obstacles, so heading + goal-velocity rewards point at the real geometry rather than
+    a straight forward line; feet_edge activates on the terrain discontinuities. Heavier
+    than the plane variant (terrain generation) — use for the actual parkour training run.
+    """
+
+    terrain_curriculum: bool = True
+    terrain: TerrainImporterCfg = TerrainImporterCfg(
+        class_type=ExtremeParkourTerrainImporter,
+        prim_path="/World/ground",
+        terrain_type="generator",
+        terrain_generator=EXTREME_PARKOUR_TERRAINS_CFG,
+        max_init_terrain_level=1,
+        collision_group=-1,
+        physics_material=sim_utils.RigidBodyMaterialCfg(
+            friction_combine_mode="multiply",
+            restitution_combine_mode="multiply",
+            static_friction=1.0,
+            dynamic_friction=1.0,
+            restitution=0.0,
+        ),
+        debug_vis=False,
+    )

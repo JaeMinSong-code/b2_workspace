@@ -226,6 +226,8 @@ class PPO:
         mean_autoenc_loss = 0
         mean_vel_loss = 0
         mean_recon_loss = 0
+        aux_updates = 0
+        aux_skipped_updates = 0
         beta = 0.01
         
         rollout_cost_returns = self.storage.cost_targets.flatten(0, 1)
@@ -415,17 +417,29 @@ class PPO:
             # self.aux_networks_optimizer.step()
             # 1) VAW Gradient step
             self.aux_networks_optimizer.zero_grad()
-            autoenc_loss.backward()
-            self.aux_networks_optimizer.step()
+            # Keep a bad VAE minibatch from poisoning the encoder used by the actor.
+            aux_step_valid = False
+            if torch.isfinite(autoenc_loss):
+                autoenc_loss.backward()
+                aux_grad_norm = nn.utils.clip_grad_norm_(
+                    self.aux_networks.parameters(), self.max_grad_norm,
+                )
+                aux_step_valid = bool(torch.isfinite(aux_grad_norm))
+            if aux_step_valid:
+                self.aux_networks_optimizer.step()
+                aux_updates += 1
+                mean_autoenc_loss += autoenc_loss.item()
+                mean_vel_loss += vel_loss.item()
+                mean_recon_loss += recon_loss.item()
+            else:
+                self.aux_networks_optimizer.zero_grad(set_to_none=True)
+                aux_skipped_updates += 1
 
             # Store the losses
             mean_value_loss += reward_value_loss.item()
             mean_cost_value_loss += cost_value_loss.mean(dim=-1).item()
             mean_entropy += entropy_batch.mean().item()
             mean_surrogate_loss += surrogate_loss.item()
-            mean_autoenc_loss += autoenc_loss.item()
-            mean_vel_loss += vel_loss.item()
-            mean_recon_loss += recon_loss.item()
             # mean_velocity_estimator_loss += velocity_estimator_loss.item()
 
         # -- For PPO
@@ -435,9 +449,12 @@ class PPO:
         mean_surrogate_loss /= num_updates
         mean_entropy /= num_updates
         # mean_velocity_estimator_loss /= num_updates
-        mean_autoenc_loss /= num_updates
-        mean_vel_loss /= num_updates
-        mean_recon_loss /= num_updates
+        mean_autoenc_loss /= max(aux_updates, 1)
+        mean_vel_loss /= max(aux_updates, 1)
+        mean_recon_loss /= max(aux_updates, 1)
+        if aux_skipped_updates:
+            print(f"[WARN] CENet: skipped {aux_skipped_updates}/{num_updates} auxiliary updates "
+                  "because the loss or gradients were non-finite; encoder weights were preserved")
         self.storage.clear()
 
         loss_dict = {
@@ -449,6 +466,7 @@ class PPO:
             # "mean_velocity_estimator_loss": mean_velocity_estimator_loss,
             "mean_vel_loss": mean_vel_loss,
             "mean_recon_loss": mean_recon_loss,
+            "aux_skipped_updates": aux_skipped_updates,
         }
 
         return loss_dict, con_vals.detach().cpu()

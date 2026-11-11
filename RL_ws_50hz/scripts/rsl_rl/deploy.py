@@ -1,9 +1,8 @@
-"""Export a B2 CENet checkpoint as a self-contained deployment bundle."""
+"""Export a B2 CENet or history encoder checkpoint as a deployment bundle."""
 
 from __future__ import annotations
 
 import argparse
-import copy
 from datetime import datetime, timezone
 import os
 from pathlib import Path
@@ -18,6 +17,8 @@ import torch
 from isaaclab.app import AppLauncher
 
 import cli_args  # isort: skip
+from deployment_policy import B2DeploymentPolicy, load_deployment_weights
+from policy_architecture import configure_policy_architecture
 
 
 _SCRIPT_PATH = Path(__file__).resolve()
@@ -34,6 +35,10 @@ parser.add_argument("--task", type=str, default="B2", help="Isaac Lab task name.
 parser.add_argument("--output-dir", type=str, default=None, help="Deployment bundle directory.")
 parser.add_argument("--opset", type=int, default=11, help="ONNX opset version.")
 parser.add_argument(
+    "--history_encoder", action="store_true",
+    help="Export history encoder + velocity estimator; default experiment: b2_constraints_histencoder.",
+)
+parser.add_argument(
     "--rsl_rl_type",
     type=str,
     default="constraints",
@@ -43,6 +48,8 @@ parser.add_argument(
 cli_args.add_rsl_rl_args(parser)
 AppLauncher.add_app_launcher_args(parser)
 args_cli, hydra_args = parser.parse_known_args()
+if args_cli.history_encoder and args_cli.rsl_rl_type != "constraints":
+    parser.error("--history_encoder requires --rsl_rl_type constraints")
 sys.argv = [sys.argv[0]] + hydra_args
 
 # Deployment never renders a scene. Keep Isaac Sim headless even when the CLI
@@ -158,35 +165,6 @@ def _resolve_output_dir(checkpoint: Path) -> Path:
     return output_dir.resolve()
 
 
-class B2DeploymentPolicy(torch.nn.Module):
-    """Deterministic actor wrapper: history -> CENet means -> action mean."""
-
-    def __init__(
-        self,
-        actor: torch.nn.Module,
-        auxiliary_networks: torch.nn.Module,
-        frame_dim: int,
-        history_length: int,
-    ):
-        super().__init__()
-        self.actor = copy.deepcopy(actor.actor).cpu()
-        self.cenet_encoder = copy.deepcopy(auxiliary_networks.cenet_encoder).cpu()
-        self.cenet_mean_vel = copy.deepcopy(auxiliary_networks.cenet_mean_vel).cpu()
-        self.cenet_mean_latent = copy.deepcopy(auxiliary_networks.cenet_mean_latent).cpu()
-        self.frame_dim = int(frame_dim)
-        self.history_length = int(history_length)
-
-    def forward(self, prop_obs_history: torch.Tensor) -> torch.Tensor:
-        newest_start = (self.history_length - 1) * self.frame_dim
-        newest_end = self.history_length * self.frame_dim
-        prop_obs = prop_obs_history[:, newest_start:newest_end]
-        hidden = self.cenet_encoder(prop_obs_history)
-        velocity = self.cenet_mean_vel(hidden)
-        latent = self.cenet_mean_latent(hidden)
-        actor_obs = torch.cat([prop_obs, velocity, latent], dim=-1)
-        return self.actor(actor_obs)
-
-
 def _yaml_safe(value: Any) -> Any:
     if value is None or isinstance(value, (bool, int, float, str)):
         return value
@@ -251,6 +229,7 @@ def _make_deployment_config(raw_env: object, env_cfg: object, checkpoint: Path) 
             "exported_at_utc": datetime.now(timezone.utc).isoformat(),
         },
         "model": {
+            "architecture": "history_encoder" if args_cli.history_encoder else "cenet",
             "input_name": "prop_obs_history",
             "output_name": "actions",
             "input_dim": input_dim,
@@ -363,20 +342,10 @@ def _validate_onnx_if_available(
 
 def _load_deployment_weights(runner: OnPolicyRunner, checkpoint: Path) -> None:
     checkpoint_data = torch.load(checkpoint, map_location=runner.device)
-    runner.alg.actor.load_state_dict(checkpoint_data["model_state_dict"])
-    auxiliary_result = runner.alg.aux_networks.load_state_dict(
-        checkpoint_data["aux_net_state_dict"], strict=False
+    load_deployment_weights(
+        runner.alg.actor, runner.alg.aux_networks, checkpoint_data,
+        history_encoder=args_cli.history_encoder,
     )
-    if auxiliary_result.missing_keys:
-        raise RuntimeError(
-            "Checkpoint is missing CENet weights required for deployment: "
-            f"{auxiliary_result.missing_keys}"
-        )
-    if auxiliary_result.unexpected_keys:
-        print(
-            "[WARN] Ignoring unused legacy auxiliary weights: "
-            f"{len(auxiliary_result.unexpected_keys)} tensors"
-        )
 
 
 def _export_bundle(
@@ -396,6 +365,7 @@ def _export_bundle(
         runner.alg.aux_networks,
         int(deployment["observation"]["frame_dim"]),
         int(deployment["observation"]["history_length"]),
+        history_encoder=args_cli.history_encoder,
     ).eval()
 
     output_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -478,7 +448,7 @@ def main(
     agent_cfg: B2LabFlatPPORunnerCfg,
 ) -> None:
     _validate_rsl_rl_import()
-    experiment_name = _DEFAULT_EXPERIMENT
+    experiment_name = "b2_constraints_histencoder" if args_cli.history_encoder else _DEFAULT_EXPERIMENT
     if args_cli.experiment_name is not None:
         experiment_name = args_cli.experiment_name
     log_root = _DEFAULT_LOG_ROOT / experiment_name
@@ -488,6 +458,8 @@ def main(
     agent_cfg = cli_args.update_rsl_rl_cfg(agent_cfg, args_cli)
     agent_cfg.experiment_name = experiment_name
     env_cfg.scene.num_envs = args_cli.num_envs
+    if args_cli.rsl_rl_type == "constraints":
+        configure_policy_architecture(env_cfg, agent_cfg, history_encoder=args_cli.history_encoder)
     if args_cli.device is not None:
         env_cfg.sim.device = args_cli.device
 
@@ -500,6 +472,7 @@ def main(
         runner = OnPolicyRunner(wrapped_env, agent_cfg.to_dict(), log_dir=None, device=agent_cfg.device)
         _load_deployment_weights(runner, checkpoint)
         runner.eval_mode()
+        print(f"[INFO] Policy architecture: {'history encoder' if args_cli.history_encoder else 'CENet'}")
         _export_bundle(runner, raw_env, env_cfg, agent_cfg, checkpoint, output_dir)
     finally:
         env.close()

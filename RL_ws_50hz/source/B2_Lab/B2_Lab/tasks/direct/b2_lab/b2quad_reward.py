@@ -3,7 +3,8 @@ from math import ceil
 import torch
 
 from isaaclab.utils.math import quat_apply, quat_apply_inverse
-from .terrain_posture import FLAT, STAIRS, ComShiftGuide, terrain_orientation_cost
+from .terrain_posture import ComShiftGuide, FootResidualOrientation
+from .step_up import StepUpGuide
 
 class B2quadReward:
     def __init__(self, env):
@@ -16,38 +17,54 @@ class B2quadReward:
         # DirectRLEnv's startup events have already randomized the link masses.
         masses = self.env._robot.root_physx_view.get_masses().to(self.env.device)
         self.com_shift_guide = ComShiftGuide(masses, self.env.dt, self.env.cfg.rewards)
-
-    def _terrain_kinds(self):
-        if self.env.terrain_kind_grid is None:  # ordinary plane terrain
-            return torch.full((self.env.num_envs,), FLAT, dtype=torch.long, device=self.env.device)
-        return self.env.terrain_kind_grid[
-            self.env._terrain.terrain_levels, self.env._terrain.terrain_types
-        ]
+        self.foot_residual_orientation = FootResidualOrientation(
+            self.env.num_envs, self.env.device, self.env.dt, self.env.cfg.rewards,
+        )
+        self.step_up_guide = StepUpGuide(self.env.num_envs, self.env.device, self.env.cfg.rewards)
 
     def update_terrain_posture(self):
+        foot_pos_w = self.env._robot.data.body_pos_w[:, self.env._feet_ids]
+        forces_w = self.env._contact_sensor.data.net_forces_w[:, self.env._feet_ids_contact]
+        self.foot_residual_orientation.update(foot_pos_w[..., 2], forces_w[..., 2] > 1.0)
         command_b = torch.zeros_like(self.env._commands[:, :3])
         command_b[:, :2] = self.env._commands[:, :2]
         command_w = quat_apply(self.env._robot.data.root_quat_w, command_b)[:, :2]
         valid = (self.env.episode_length_buf > 1) & ~self.env.reset_buf.bool()
         self.com_shift_guide.update(
             self.env._robot.data.body_com_pos_w,
-            self.env._robot.data.body_pos_w[:, self.env._feet_ids],
-            self.env._contact_sensor.data.net_forces_w[:, self.env._feet_ids_contact],
-            self.env._height_scanner.data.ray_hits_w,
-            command_w, self._terrain_kinds() == STAIRS, valid,
+            foot_pos_w,
+            forces_w,
+            command_w, valid,
             self.env.cfg.commands.zero_command_threshold,
         )
 
-    def _reward_terrain_orientation(self):
-        # Scale -50: flat roll/pitch -50, nonflat roll -10, nonflat pitch free.
-        return terrain_orientation_cost(
-            self.env._robot.data.projected_gravity_b,
-            self._terrain_kinds() == FLAT,
-            self.env.cfg.rewards.terrain_orientation_nonflat_roll_weight,
-        )
+    def _reward_foot_residual_orientation(self):
+        return self.foot_residual_orientation.cost(self.env._robot.data.projected_gravity_b)
+
+    def _reward_foot_residual_ang_vel_xy(self):
+        return self.foot_residual_orientation.angular_velocity_cost(self.env._robot.data.root_ang_vel_b)
 
     def _reward_com_shift(self):
         return self.com_shift_guide.cost
+
+    def accumulate_step_up_contact(self):
+        command_b = torch.zeros_like(self.env._commands[:, :3])
+        command_b[:, :2] = self.env._commands[:, :2]
+        command_w = quat_apply(self.env._robot.data.root_quat_w, command_b)[:, :2]
+        valid = (self.env.episode_length_buf > 1) & ~self.env.reset_buf.bool()
+        self.step_up_guide.accumulate(
+            self.env._robot.data.body_pos_w[:, self.env._feet_ids],
+            self.env._robot.data.body_lin_vel_w[:, self.env._feet_ids],
+            self.env._contact_sensor.data.net_forces_w[:, self.env._feet_ids_contact],
+            command_w, self.env.desired_contact_states < .5, valid,
+            self.env.physics_dt, self.env.cfg.commands.zero_command_threshold,
+        )
+
+    def _reward_step_up_clearance(self):
+        valid = (self.env.episode_length_buf > 1) & ~self.env.reset_buf.bool()
+        # Scales are multiplied by policy dt; normalize the event increment so
+        # a complete target pays at most the configured scale, not scale * dt.
+        return self.step_up_guide.consume_bonus(valid) / self.env.dt
 
     def accumulate_swing_clearance_contact(self):
         """이번 제어 스텝의 모든 물리 서브스텝에서 순간 걸림을 누적한다."""
@@ -151,6 +168,12 @@ class B2quadReward:
         com_height = self.env.com_height.squeeze(-1)  # (num_envs,)
         height_error = torch.square(com_height - target_height)
         return height_error
+
+    def _reward_foot_residual_base_height(self):
+        weight = self.foot_residual_orientation.attenuation(
+            self.env.cfg.rewards.foot_residual_base_height_sigma,
+        )
+        return self._reward_base_height() * weight
 
     def _reward_torques(self):
         # Penalize torques
@@ -287,7 +310,7 @@ class B2quadReward:
         slip_penalty = foot_vel_magnitude * contact_mask.float()  # 접촉된 발의 속도만큼 패널티
         return slip_penalty.sum(dim=1)
 
-    def _reward_contact_vel(self):
+    def _reward_contact_vel(self, horizontal_mask=None):
         # 높이에 따른 발 속도 페널티를 통합. 두 성분 모두 WORLD 좌표계:
         # 몸통 pitch/roll 때문에 수직 이륙이 수평 움직임으로 벌어지지 않는다.
         cfg = self.env.cfg.rewards
@@ -308,32 +331,23 @@ class B2quadReward:
         horizontal_gate = torch.exp(-torch.square(heights.clamp_min(0.0) / horizontal_sigma))
         horizontal = torch.linalg.vector_norm(velocity_w[..., :2], dim=-1) * horizontal_gate
         horizontal_cost = horizontal.mean(dim=1) + 0.5 * horizontal.amax(dim=1)
+        if horizontal_mask is not None:
+            horizontal_cost = horizontal_cost * horizontal_mask
         # 성분별로 집계한 뒤 합산: 서로 다른 발이 수평/하강 최대여도 기존 크기 유지.
         cost = cfg.contact_vel_vertical_weight * vertical_cost + cfg.contact_vel_horizontal_weight * horizontal_cost
         valid = (self.env.episode_length_buf > 1) & ~self.env.reset_buf.bool()
         return cost * valid.float()
 
-    def _reward_liftoff_backward(self):
-        # 충돌 예약 없이 매 스윙 초반에만 진행 반대 방향의 발 속도를 안내한다.
-        # 실제 상승/접촉 여부로 gate하지 않아 막혀 멈춘 발도 오차를 받는다.
-        cfg = self.env.cfg.rewards
-        command_b = torch.zeros_like(self.env._commands[:, :3])
-        command_b[:, :2] = self.env._commands[:, :2]
-        command_xy_w = quat_apply(self.env._robot.data.root_quat_w, command_b)[:, :2]
-        command_speed = torch.linalg.vector_norm(command_xy_w, dim=-1, keepdim=True)
-        direction_w = command_xy_w / command_speed.clamp_min(1e-6)
-        target_xy_w = -cfg.liftoff_backward_speed * direction_w
-
-        swing_phase = (self.env.foot_indices - self.env.cfg.gait_stance_fraction) / (1.0 - self.env.cfg.gait_stance_fraction)
-        u = (swing_phase / cfg.liftoff_backward_phase_end).clamp(0.0, 1.0)
-        phase_weight = torch.where((u > 0) & (u < 1), torch.sin(torch.pi * u).square(), 0.0)
-        velocity_xy_w = self.env._robot.data.body_lin_vel_w[:, self.env._feet_ids, :2]
-        error = torch.linalg.vector_norm(velocity_xy_w - target_xy_w[:, None, :], dim=-1)
-        per_foot = error * phase_weight
-        cost = per_foot.mean(dim=1) + 0.5 * per_foot.amax(dim=1)
-        moving = command_speed.squeeze(1) > self.env.cfg.commands.zero_command_threshold
-        valid = (self.env.episode_length_buf > 1) & ~self.env.reset_buf.bool() & moving
-        return cost * valid.float()
+    def _reward_contact_vel_rough(self):
+        # XY only for in-place yaw commands; downward Z for every command.
+        commands = self.env._commands[:, :3]
+        threshold = self.env.cfg.commands.zero_command_threshold
+        turning = ((torch.linalg.vector_norm(commands[:, :2], dim=1) < threshold)
+                   & (commands[:, 2].abs() >= threshold))
+        weight = self.foot_residual_orientation.attenuation(
+            self.env.cfg.rewards.contact_vel_rough_sigma,
+        )
+        return self._reward_contact_vel(horizontal_mask=turning) * weight
 
     def _reward_feet_stumble(self):
         # 계단 라이저(수직면)에 발이 부딪혀 뒤로 걸리는 'stumble' 억제.

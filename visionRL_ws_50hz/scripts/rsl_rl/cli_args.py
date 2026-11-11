@@ -1,89 +1,30 @@
-# Copyright (c) 2022-2025, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
-# All rights reserved.
-#
-# SPDX-License-Identifier: BSD-3-Clause
-
-from __future__ import annotations
-
-import argparse
-import random
-from typing import TYPE_CHECKING
-import torch
-import os
-
-if TYPE_CHECKING:
-    from isaaclab_rl.rsl_rl import RslRlOnPolicyRunnerCfg
+"""Command-line options shared by parkour training and playback."""
 
 
-def add_rsl_rl_args(parser: argparse.ArgumentParser):
-    """Add RSL-RL arguments to the parser.
-
-    Args:
-        parser: The parser to add the arguments to.
-    """
-    # create a new argument group
-    arg_group = parser.add_argument_group("rsl_rl", description="Arguments for RSL-RL agent.")
-    # -- experiment arguments
-    arg_group.add_argument(
-        "--experiment_name", type=str, default=None, help="Name of the experiment folder where logs will be stored."
-    )
-    arg_group.add_argument("--run_name", type=str, default=None, help="Run name suffix to the log directory.")
-    # -- load arguments
-    arg_group.add_argument("--resume", action="store_true", default=False, help="Whether to resume from a checkpoint.")
-    arg_group.add_argument("--load_run", type=str, default=None, help="Name of the run folder to resume from.")
-    arg_group.add_argument("--checkpoint", type=str, default=None, help="Checkpoint file to resume from.")
-    # -- logger arguments
-    arg_group.add_argument(
-        "--logger", type=str, default=None, choices={"wandb", "tensorboard", "neptune"}, help="Logger module to use."
-    )
-    arg_group.add_argument(
-        "--log_project_name", type=str, default=None, help="Name of the logging project when using wandb or neptune."
-    )
+def add_rsl_rl_args(parser, *, training=False):
+    group = parser.add_argument_group("parkour")
+    group.add_argument("--experiment_name", default="b2_parkour", help="Experiment folder under logs/rsl_rl.")
+    if training:
+        group.add_argument("--run_name", default=None, help="Suffix for a new training run.")
+        group.add_argument("--resume", action="store_true", help="Resume teacher PPO training.")
+        group.add_argument("--log_interval", type=int, default=10, help="Console output interval; TensorBoard keeps every iteration.")
+    group.add_argument("--load_run", default=None, help="Run name or regular expression for checkpoint selection.")
+    group.add_argument("--checkpoint", default=None, help="Explicit teacher .pt path.")
 
 
-def parse_rsl_rl_cfg(task_name: str, args_cli: argparse.Namespace) -> RslRlOnPolicyRunnerCfg:
-    """Parse configuration for RSL-RL agent based on inputs.
-
-    Args:
-        task_name: The name of the environment.
-        args_cli: The command line arguments.
-
-    Returns:
-        The parsed configuration for RSL-RL agent based on inputs.
-    """
-    from isaaclab_tasks.utils.parse_cfg import load_cfg_from_registry
-
-    # load the default configuration
-    rslrl_cfg: RslRlOnPolicyRunnerCfg = load_cfg_from_registry(task_name, "rsl_rl_cfg_entry_point")
-    rslrl_cfg = update_rsl_rl_cfg(rslrl_cfg, args_cli)
-    return rslrl_cfg
-
-
-def update_rsl_rl_cfg(agent_cfg: RslRlOnPolicyRunnerCfg, args_cli: argparse.Namespace):
-    """Update configuration for RSL-RL agent based on inputs.
-
-    Args:
-        agent_cfg: The configuration for RSL-RL agent.
-        args_cli: The command line arguments.
-
-    Returns:
-        The updated configuration for RSL-RL agent based on inputs.
-    """
-    # override the default configuration with CLI arguments
-    if hasattr(args_cli, "seed") and args_cli.seed is not None:
-        # randomly sample a seed if seed = -1
-        if args_cli.seed == -1:
-            args_cli.seed = random.randint(0, 10000)
-        agent_cfg.seed = args_cli.seed
-    if args_cli.resume is not None:
-        agent_cfg.resume = args_cli.resume
-    if args_cli.load_run is not None:
-        agent_cfg.load_run = args_cli.load_run
-    if args_cli.checkpoint is not None:
-        agent_cfg.load_checkpoint = args_cli.checkpoint
-    if args_cli.run_name is not None:
-        agent_cfg.run_name = args_cli.run_name
-    if args_cli.logger is not None:
-        agent_cfg.logger = args_cli.logger
-
+def update_rsl_rl_cfg(agent_cfg, args):
+    agent_cfg.experiment_name = args.experiment_name
+    if args.load_run is not None:
+        agent_cfg.load_run = args.load_run
+    agent_cfg.resume = getattr(args, "resume", False)
+    if getattr(args, "seed", None) is not None:
+        agent_cfg.seed = args.seed
+    if getattr(args, "device", None) is not None:
+        agent_cfg.device = args.device
+    if getattr(args, "max_iterations", None) is not None:
+        agent_cfg.max_iterations = args.max_iterations
+    if hasattr(args, "log_interval"):
+        if args.log_interval < 1:
+            raise ValueError("log_interval must be positive")
+        agent_cfg.log_interval = args.log_interval
     return agent_cfg

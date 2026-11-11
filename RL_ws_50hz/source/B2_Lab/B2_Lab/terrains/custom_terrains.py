@@ -195,7 +195,7 @@ CURRICULUM_TERRAINS_CFG = TerrainGeneratorCfg(
         "pyramid_stairs": terrain_gen.MeshPyramidStairsTerrainCfg(
             proportion=0.4,
             # step_height_range=(0.05, 0.23),
-            step_height_range=(0.05, 0.26),
+            step_height_range=(0.05, 0.18),
             step_width=0.3,
             platform_width=3.0,
             border_width=1.0,
@@ -299,7 +299,7 @@ PLAY_TERRAINS_CFG = TerrainGeneratorCfg(
         ),
         "pyramid_stairs_inv": terrain_gen.MeshInvertedPyramidStairsTerrainCfg(
             proportion=0.2,
-            step_height_range=(0.15, 0.15),
+            step_height_range=(0.25, 0.25),
             step_width=0.3,
             platform_width=3.0,
             border_width=1.0,

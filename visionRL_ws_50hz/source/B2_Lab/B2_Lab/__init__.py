@@ -1,14 +1,3 @@
-# Copyright (c) 2022-2025, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
-# All rights reserved.
-#
-# SPDX-License-Identifier: BSD-3-Clause
+"""B2 parkour environments for Isaac Lab."""
 
-"""
-Python module serving as a project/extension template.
-"""
-
-# Register Gym environments.
-from .tasks import *
-
-# Register UI extensions.
-from .ui_extension_example import *
+from . import tasks  # noqa: F401 -- register Gym tasks

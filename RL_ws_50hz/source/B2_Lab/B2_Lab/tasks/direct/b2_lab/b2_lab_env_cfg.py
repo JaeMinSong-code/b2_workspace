@@ -241,6 +241,7 @@ class B2LabFlatEnvCfg(DirectRLEnvCfg):
     # 확실히 강등, 잘 따라감(track_q≈0.9)은 승급되도록 잡음.
     terrain_curriculum_up_threshold = 0.6    # 이보다 잘 따라가면 승급 (계단 추종이 구조적으로 낮아 0.8→0.6 완화)
     terrain_curriculum_down_threshold = 0.2  # 이보다 못 따라가면 강등 (up=0.6과 밴드 0.2 유지해 레벨 churn 방지)
+    terrain_curriculum_randomize_at_max_level = True  # 최고 레벨 성공 시 무작위 재배치; False면 최고 레벨 유지
 
     # scene
     scene: InteractiveSceneCfg = InteractiveSceneCfg(num_envs=4096, env_spacing=4.0, replicate_physics=True)
@@ -313,13 +314,13 @@ class B2LabFlatEnvCfg(DirectRLEnvCfg):
     class rewards:
         class scales:
             # # # 평지보행
-            # tracking_lin_vel = 20.0
+            # tracking_lin_vel = 10.0
             # tracking_ang_vel = 5.0
             # alive = 5.0
             # base_height = -10.0
-            # lin_vel_z = -20.0  # lin_vel_z = -6.0
+            # lin_vel_z = -10.0  # lin_vel_z = -6.0
             # ang_vel_xy = -20.0  # ang_vel_xy = -10.0
-            # orientation = -50.0   # (구) pitch+roll 둘 다 지면법선 기준. 아래로 분리:
+            # flat_orientation = -100.0   # (구) pitch+roll 둘 다 지면법선 기준. 아래로 분리:
             # # pitch_orientation = -10.0  # pitch만 지면과 평행(경사면 앞뒤 숙임 허용)
             # # roll_orientation = -10.0   # roll만 절대(중력) 수평 유지
             # torques = -1.0e-5
@@ -338,31 +339,39 @@ class B2LabFlatEnvCfg(DirectRLEnvCfg):
             tracking_lin_vel = 20.0
             tracking_ang_vel = 5.0
             # alive = 5.0
-            base_height = -20.0
-            lin_vel_z = -6.0
-            ang_vel_xy = -20.0  # 계단 몸통 회전 허용 확대: 기존 -50에서 완화
-            terrain_orientation = -50.0  # flat: roll/pitch -50; 비평지: roll만 -10
-            com_shift = -1.0  # 계단 상승/하강 시 지지발 기준 작은 CoM 이동 유도
+            foot_residual_base_height = -20.0  # 평지 높이 유지, 지지발 높이 차에 따라 exp 완화
+            lin_vel_z = -10.0
+            foot_residual_ang_vel_xy = -10.0  # orientation과 같은 지지발 높이 감쇠 적용
+            foot_residual_orientation = -50.0  # 지지발 높이 차에 따라 roll/pitch 완화
+            com_shift = -1.0  # 앞뒤 지지발 높이 차에 따라 작은 CoM 이동 유도
             torques = -1.0e-5
             dof_acc = -2.5e-7
             dof_vel = -1.0e-7
             action_rate = -0.01
-            joint_deviation_from_default = -0.5
+            # joint_deviation_from_default = -0.5
             action_smoothness_1 = -0.01
             action_smoothness_2 = -0.1
-            contact_vel = -10.0
-            liftoff_backward = -20.0
+            contact_vel_rough = -10.0  # 제자리 회전만 XY 억제, 하강 Z는 항상; 지지발 높이 차로 exp 완화
+            step_up_clearance = 1.0  # 걸림 후 다음 스윙의 상승량 증가에 대한 보너스
             stand_still = -10.0
 
         # 이전 값: tracking_sigma = 0.25
         tracking_sigma = 0.25  # B2 reference std=sqrt(0.25)와 동일한 exp 분모
         tracking_yaw_sigma = 0.25  # B2 reference std=sqrt(0.25)와 동일한 exp 분모
-        terrain_orientation_nonflat_roll_weight = 0.2  # -50 × 0.2 = -10
+        foot_residual_orientation_deadband = 0.02  # 지지발 높이 차 허용폭 [m]
+        foot_residual_orientation_roll_sigma = 0.07  # roll exp 감쇠 높이 폭 [m]
+        foot_residual_orientation_pitch_sigma = 0.0515  # 높이 차 12cm에서 pitch 계수 약 -3.6
+        foot_residual_orientation_min_roll_weight = 0.20  # roll 패널티 하한 (-50 × 0.2 = -10)
+        foot_residual_orientation_min_pitch_weight = 0.05  # pitch 패널티 하한
+        foot_residual_orientation_recovery_tau = 0.10  # 지지발 부족 시 높이 차 복귀 시정수 [s]
+        foot_residual_base_height_sigma = 0.07  # 공통 2cm 허용폭 이후 높이 패널티 exp 감쇠 폭 [m]
+        contact_vel_rough_sigma = 0.07  # 공통 2cm 허용폭 이후 XYZ 접촉속도 exp 감쇠 폭 [m]
         com_shift_max_distance = 0.03  # 지지발 중심 대비 진행 방향 목표 [m]
         com_shift_deadband = 0.01  # 목표 오차 허용폭 [m]
         com_shift_sigma = 0.05  # 비용 1-exp(-(오차/sigma)^2)의 폭 [m]
-        com_shift_slope_min = 0.05  # 명령 방향 dz/distance; 이하면 보조항 비활성
-        com_shift_slope_full = 0.30  # 이 경사부터 최대 목표 이동
+        com_shift_height_min = 0.02  # 앞뒤 지지발 높이 차; 이하면 비활성 [m]
+        com_shift_height_full = 0.15  # 이 높이 차부터 최대 목표 이동 [m]
+        com_shift_min_support_span = 0.10  # 명령 방향 앞뒤 지지발 평균 간 최소 거리 [m]
         com_shift_filter_tau = 0.1  # 지지발 중심 저역통과 필터 시정수 [s]
         com_shift_contact_force_z = 1.0  # 최신 world +z 힘 기준 지지발 [N]
         # contact_vel 전체 scale에 성분별 weight를 곱한다. 초기 유효 가중치는 각각 -10.
@@ -372,9 +381,12 @@ class B2LabFlatEnvCfg(DirectRLEnvCfg):
         contact_vel_horizontal_sigma_stumble = 0.10
         contact_vel_horizontal_weight = 1.0
         contact_vel_horizontal_hold_s = 1.0  # 한 발이 걸리면 모든 발의 수평 sigma 확대 유지 [s]
-        # 매 스윙 초반: 월드 수평면에서 명령 진행 방향 반대의 속도 추종.
-        liftoff_backward_speed = 0.15  # [m/s]
-        liftoff_backward_phase_end = 0.30  # 스윙 초반 30%, sin² 가중치로 시작/끝 완화
+        step_up_block_force = 20.0  # 명령 반대 방향 수평 접촉력 하한 [N]
+        step_up_block_speed = 0.05  # 걸림 판정: 명령 방향 발 속도 상한 [m/s]
+        step_up_block_time = 0.03  # 걸림 조건의 최소 연속 지속 시간 [s]
+        step_up_height_margin = 0.04  # 이전 실패 스윙 최고 상승량보다 더 들 높이 [m]
+        step_up_max_height = 0.25  # 추가 스윙 상승량 목표 상한 [m]
+        step_up_timeout = 1.5  # 다음 스윙 대기 및 목표 유효 시간 [s]
         # 수평 접촉력 > stumble_ratio·|수직 접촉력| 인 접촉 발을 '걸림'으로 판정.
         # ratio↑일수록 더 확실한 충돌만 벌(오탐↓). 경사 tan≈0.7 대비 여유 두려면 2.0 이상 권장.
         stumble_ratio = 2.0
@@ -386,6 +398,7 @@ class B2LabFlatEnvCfg(DirectRLEnvCfg):
         cost_container_name = "B2quadCost"
         # c5 전용 착지 기준: 접촉력 이력 중 월드 +z 힘이 이 값을 넘으면 지지 접촉.
         gait_contact_force_z_threshold = 1.0  # [N], 기존 접촉 임계값 유지
+        gait_foot_residual_sigma = 0.07  # 지지발 높이 차에 따른 gait cost exp 감쇠 폭 [m]
 
         class scales:
             c1com_height = 1.0        # 0
@@ -393,7 +406,7 @@ class B2LabFlatEnvCfg(DirectRLEnvCfg):
             c3dof_vel = 1.0           # 2
             c4target_slew = 1.0       # 3
             # c4foot_clearance = 1.0
-            c5gait_pattern = 1.0      # 4
+            c5gait_pattern_foot_residual = 1.0  # 4: 지지발 높이 차에 따라 exp로 완화
             c6undesired_contact = 1.0  # 5
 
     class commands:
@@ -402,6 +415,7 @@ class B2LabFlatEnvCfg(DirectRLEnvCfg):
         # resampling_time = 20.  # time before command are changed[s]
         heading_command = False  # heading 명령어 사용 여부 (False면 ang_vel_yaw 명령어 사용)
         zero_command_probability = 0.05
+        in_place_turn_probability = 0.20  # yaw 지령 모드: 전체 샘플 중 XY=0인 회전 비율 (정지와 별도)
         zero_command_threshold = 0.05
 
         class ranges:

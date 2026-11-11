@@ -35,6 +35,7 @@ class PPO:
         gae_coeff=0.97,
         device="cpu",
         normalize_advantage_per_mini_batch=False,
+        height_loss_coef=0.5,
         # # Symmetry parameters
         # symmetry_cfg: dict | None = None,
     ):
@@ -47,6 +48,9 @@ class PPO:
         self.normalize_advantage_per_mini_batch = normalize_advantage_per_mini_batch
         self.velocity_loss_coef = velocity_loss_coef
         self.priv_loss_coef = priv_loss_coef
+        if not 0.0 <= height_loss_coef < float("inf"):
+            raise ValueError("height_loss_coef must be finite and nonnegative")
+        self.height_loss_coef = height_loss_coef
         self.num_cost = num_cost
 
         # Constraint parameters (like agent.py)
@@ -77,10 +81,11 @@ class PPO:
         # self.actor_optimizer = optim.Adam(self.actor.parameters(), lr=learning_rate)
         self.aux_networks = aux_networks
         self.aux_networks.to(self.device)
-        # Actor + history encoder는 PPO로 학습
+        # PPO and scan reconstruction share one history-encoder backward pass.
         self.actor_encoder_parameters = (
             list(self.actor.parameters())
             + list(self.aux_networks.privileged_encoder.parameters())
+            + list(self.aux_networks.height_decoder.parameters())
         )
         self.actor_optimizer = optim.Adam(
             self.actor_encoder_parameters, lr=learning_rate
@@ -228,6 +233,7 @@ class PPO:
         mean_surrogate_loss = 0
         mean_entropy = 0
         mean_velocity_estimator_loss = 0
+        mean_height_reconstruction_loss = 0
         mean_autoenc_loss = 0
         mean_vel_loss = 0
         mean_recon_loss = 0
@@ -407,6 +413,14 @@ class PPO:
             surrogate_loss = torch.max(surrogate, surrogate_clipped).mean()
 
             actor_loss = surrogate_loss - (self.entropy_coef * entropy_batch.mean())
+            height_reconstruction_loss = actor_loss.new_zeros(())
+            if self.height_loss_coef > 0:
+                height_prediction = self.aux_networks.height_decoder(history_latent_batch)
+                # Same-step clean scan target already stored alongside this history.
+                height_reconstruction_loss = F.mse_loss(
+                    height_prediction, height_obs_batch.detach()
+                )
+                actor_loss = actor_loss + self.height_loss_coef * height_reconstruction_loss
 
             # Actor networks Gradient step
             self.actor_optimizer.zero_grad()
@@ -437,6 +451,7 @@ class PPO:
             # mean_vel_loss += vel_loss.item()
             # mean_recon_loss += recon_loss.item()
             mean_velocity_estimator_loss += velocity_estimator_loss.item()
+            mean_height_reconstruction_loss += height_reconstruction_loss.item()
 
         # -- For PPO
         num_updates = self.num_learning_epochs * self.num_mini_batches
@@ -445,6 +460,7 @@ class PPO:
         mean_surrogate_loss /= num_updates
         mean_entropy /= num_updates
         mean_velocity_estimator_loss /= num_updates
+        mean_height_reconstruction_loss /= num_updates
         mean_autoenc_loss /= num_updates
         mean_vel_loss /= num_updates
         mean_recon_loss /= num_updates
@@ -457,6 +473,7 @@ class PPO:
             "entropy": mean_entropy,
             "autoencoder": mean_autoenc_loss,
             "mean_velocity_estimator_loss": mean_velocity_estimator_loss,
+            "height_reconstruction": mean_height_reconstruction_loss,
             "mean_vel_loss": mean_vel_loss,
             "mean_recon_loss": mean_recon_loss,
         }

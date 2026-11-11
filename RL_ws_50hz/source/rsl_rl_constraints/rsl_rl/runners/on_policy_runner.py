@@ -10,6 +10,8 @@ from torch.utils.tensorboard import SummaryWriter as TensorboardSummaryWriter
 
 import rsl_rl
 from rsl_rl.algorithms import PPO
+from rsl_rl.algorithms.ppo_cnet import PPO as CENetPPO
+from rsl_rl.algorithms.ppo_historyencoder import PPO as HistoryEncoderPPO
 from rsl_rl.env import VecEnv
 from rsl_rl.modules.auxiliary_networks import AuxiliaryNetworks
 from rsl_rl.modules.actor_critic import Actor, RewardCritic, CostCritic
@@ -19,8 +21,12 @@ from rsl_rl.modules.normalizer import EmpiricalNormalization, EmpiricalHistoryNo
 class OnPolicyRunner:
     def __init__(self, env: VecEnv, train_cfg: dict, log_dir: str | None = None, device="cpu"):
         self.cfg = train_cfg
-        self.alg_cfg = train_cfg["algorithm"]
-        self.aux_networks_cfg = train_cfg["aux_network"]
+        self.alg_cfg = deepcopy(train_cfg["algorithm"])
+        self.aux_networks_cfg = deepcopy(train_cfg["aux_network"])
+        self.policy_architecture = train_cfg.get("policy_architecture", "history_encoder")
+        algorithms = {"cenet": CENetPPO, "history_encoder": HistoryEncoderPPO}
+        if self.policy_architecture not in algorithms:
+            raise ValueError(f"Unknown policy architecture: {self.policy_architecture}")
         self.policy_cfg = train_cfg["policy"]
         self.device = device
         self.env = env
@@ -52,9 +58,16 @@ class OnPolicyRunner:
 
         aux_nets_class = AuxiliaryNetworks
         self.aux_nets: AuxiliaryNetworks = aux_nets_class(num_velocity_estimator_obs, num_priv_obs, \
-                                                          num_height_scan, num_prop_obs, num_prop_obs_history, 16, **self.aux_networks_cfg)
+                                                          num_height_scan, num_prop_obs, num_prop_obs_history,
+                                                          train_cfg.get("cenet_latent_dim", 16),
+                                                          architecture=self.policy_architecture, **self.aux_networks_cfg)
 
-        alg_class = eval(self.alg_cfg.pop("class_name"))  # PPO
+        class_name = self.alg_cfg.pop("class_name", "PPO")
+        if class_name != "PPO":
+            raise ValueError(f"Unsupported algorithm: {class_name}")
+        alg_class = algorithms[self.policy_architecture]
+        if self.policy_architecture == "cenet":
+            self.alg_cfg.pop("height_loss_coef", None)  # CENet uses its existing VAE loss.
         self.alg_cfg.pop("symmetry_cfg", None)
         self.alg_cfg.pop("rnd_cfg", None)
         self.alg: PPO = alg_class(actor, rewardCritic, costCritic, self.aux_nets, self.num_cost, device=self.device, **self.alg_cfg)
@@ -305,6 +318,7 @@ class OnPolicyRunner:
             "aux_net_optimizer_state_dict": self.alg.aux_networks_optimizer.state_dict(),
             "iter": self.current_learning_iteration,
             "learning_rate": self.alg.learning_rate,
+            "policy_architecture": self.policy_architecture,
             "infos": infos,
         }
         # saved_dict["obs_history_norm_state_dict"] = self.obs_history_normalizer.state_dict()
@@ -313,24 +327,49 @@ class OnPolicyRunner:
         torch.save(saved_dict, path)
 
     def load(self, path: str, load_optimizer: bool = True):
-        loaded_dict = torch.load(path)
+        loaded_dict = torch.load(path, map_location=self.device)
+        checkpoint_architecture = loaded_dict.get("policy_architecture")
+        if checkpoint_architecture is not None and checkpoint_architecture != self.policy_architecture:
+            raise ValueError(f"Checkpoint architecture {checkpoint_architecture} does not match {self.policy_architecture}")
+        for state_key in ("model_state_dict", "reward_critic_state_dict",
+                          "cost_critic_model_state_dict", "aux_net_state_dict"):
+            invalid = [name for name, value in loaded_dict[state_key].items()
+                       if torch.is_tensor(value) and not torch.isfinite(value).all()]
+            if invalid:
+                raise ValueError(f"Checkpoint {state_key} has non-finite weights: {invalid}; "
+                                 "resume from an earlier checkpoint")
         self.alg.actor.load_state_dict(loaded_dict["model_state_dict"])
         self.alg.reward_critic.load_state_dict(loaded_dict["reward_critic_state_dict"])
         self.alg.cost_critic.load_state_dict(loaded_dict["cost_critic_model_state_dict"])
-        # 구버전 checkpoint에는 지금은 주석 처리된 estimator/encoder 가중치가 남아 있음
-        # → unexpected key는 무시하되, missing key는 진짜 문제이므로 에러 유지
+        # Only a wholly absent decoder is allowed when migrating history-only runs.
         aux_result = self.alg.aux_networks.load_state_dict(loaded_dict["aux_net_state_dict"], strict=False)
         if aux_result.unexpected_keys:
             print(f"[WARN] aux_networks: 구버전 checkpoint의 미사용 가중치 {len(aux_result.unexpected_keys)}개 무시함")
-        if aux_result.missing_keys:
+        decoder_keys = ({f"height_decoder.{key}" for key in self.alg.aux_networks.height_decoder.state_dict()}
+                        if self.policy_architecture == "history_encoder" else set())
+        legacy_no_decoder = bool(decoder_keys) and set(aux_result.missing_keys) == decoder_keys
+        if aux_result.missing_keys and not legacy_no_decoder:
             raise RuntimeError(f"aux_networks에 없는 가중치: {aux_result.missing_keys}")
+        if legacy_no_decoder:
+            print("[WARN] Legacy history checkpoint: height decoder starts with fresh weights")
         # -----------------load normalizer----------------------------- #
         # self.obs_history_normalizer.load_state_dict(loaded_dict["obs_history_norm_state_dict"])
         # self.velocity_obs_normalizer.load_state_dict(loaded_dict["vel_norm_state_dict"])
         # self.privileged_obs_normalizer.load_state_dict(loaded_dict["privileged_obs_norm_state_dict"])
 
         if load_optimizer:
-            self.alg.actor_optimizer.load_state_dict(loaded_dict["optimizer_state_dict"])
+            actor_optimizer_state = deepcopy(loaded_dict["optimizer_state_dict"])
+            if legacy_no_decoder:
+                # Decoder parameters were appended after actor + history encoder.
+                # Keep their Adam moments and add decoder IDs with no prior state.
+                groups = actor_optimizer_state["param_groups"]
+                num_decoder_params = len(list(self.alg.aux_networks.height_decoder.parameters()))
+                expected_old_size = len(self.alg.actor_encoder_parameters) - num_decoder_params
+                if len(groups) != 1 or len(groups[0]["params"]) != expected_old_size:
+                    raise ValueError("Legacy actor optimizer does not match actor + history encoder")
+                next_id = max(groups[0]["params"], default=-1) + 1
+                groups[0]["params"].extend(range(next_id, next_id + num_decoder_params))
+            self.alg.actor_optimizer.load_state_dict(actor_optimizer_state)
             self.alg.reward_critic_optimizer.load_state_dict(loaded_dict["reward_critic_optimizer_state_dict"])
             self.alg.cost_critic_optimizer.load_state_dict(loaded_dict["cost_critic_optimizer_state_dict"])
             try:
@@ -338,6 +377,12 @@ class OnPolicyRunner:
             except ValueError:
                 # 구버전 checkpoint는 미사용 네트워크 파라미터까지 optimizer에 있어 그룹 크기 불일치
                 print("[WARN] aux optimizer state 불일치(구버전 checkpoint) — optimizer는 새로 초기화된 상태로 진행")
+            if any(not torch.isfinite(value).all()
+                   for state in self.alg.aux_networks_optimizer.state.values()
+                   for value in state.values() if torch.is_tensor(value)):
+                self.alg.aux_networks_optimizer.state.clear()
+                print("[WARN] Auxiliary optimizer contains NaN/Inf: reset its Adam moments; "
+                      "model weights and the other optimizers were preserved")
 
             # adaptive LR 스케줄의 현재 learning_rate 복원.
             # 복원 안 하면 resume 첫 업데이트가 cfg 초기값(1e-3)으로 시작 → 수렴한(1e-5) 정책에

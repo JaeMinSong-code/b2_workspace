@@ -87,7 +87,7 @@ class ActorCriticParkour(nn.Module):
         num_actions,
         # --- observation layout (must sum to num_actor_obs) ---
         num_prop=49,
-        num_scan=100,
+        num_scan=121,
         num_priv=3,
         num_priv_latent=33,
         num_hist=10,
@@ -183,7 +183,7 @@ class ActorCriticParkour(nn.Module):
         Trains the proprio-history encoder to regress the (detached) privileged
         latent produced by the privileged encoder. After phase-1 training the
         history encoder can stand in for the privileged encoder at deployment
-        (student runs with hist_encoding=True, no privileged info needed).
+        (student runs with hist_encoding=True; explicit base velocity is still required).
         Gradient flows only to the history encoder (target is detached).
         """
         _, _, _, priv_latent, history = self._split(obs)

@@ -7,8 +7,6 @@ from isaaclab.envs import DirectRLEnv
 from isaaclab.envs.common import VecEnvStepReturn
 from isaaclab.sensors import ContactSensor, RayCaster
 from .b2_lab_env_cfg import B2LabFlatEnvCfg
-from .terrain_posture import terrain_kind_grid
-from B2_Lab.terrains.custom_terrains import PlayTerrainGenerator
 import numpy as np
 from isaaclab.utils.math import quat_apply_inverse, quat_apply, wrap_to_pi, quat_apply_yaw
 import omni.usd
@@ -54,14 +52,6 @@ class B2LabEnv(DirectRLEnv):
         self.cfg.terrain.num_envs = self.scene.cfg.num_envs
         self.cfg.terrain.env_spacing = self.scene.cfg.env_spacing
         self._terrain = self.cfg.terrain.class_type(self.cfg.terrain)
-        # Tile labels follow generation layout, not a transient local slope.
-        generator = self.cfg.terrain.terrain_generator
-        self.terrain_kind_grid = None
-        if self.cfg.terrain.terrain_type == "generator":
-            kinds = terrain_kind_grid(
-                generator, by_row=issubclass(generator.class_type, PlayTerrainGenerator)
-            )
-            self.terrain_kind_grid = torch.as_tensor(kinds, device=self.device, dtype=torch.long)
         # min_init_terrain_level: IsaacLab TerrainImporter 는 초기 레벨을 [0, max_init] 에서만
         # 샘플한다(하한 0 고정). cfg.terrain.min_init_terrain_level 를 주면 생성 직후
         # terrain_levels 를 [min, max] 범위로 다시 샘플하고 env_origins 를 재계산한다.
@@ -280,6 +270,10 @@ class B2LabEnv(DirectRLEnv):
         move_up = has_cmd & (track_q > up_thr)
         move_down = has_cmd & (track_q < down_thr)
         move_down &= ~move_up
+        if not self.cfg.terrain_curriculum_randomize_at_max_level:
+            # Prevent overflow into Isaac Lab's random-level reassignment.
+            # Failed episodes can still move down from the highest level.
+            move_up &= self._terrain.terrain_levels[env_ids] < self._terrain.max_terrain_level - 1
         self._terrain.update_env_origins(env_ids, move_up, move_down)
 
     def _reset_idx(self, env_ids: torch.Tensor | None):
@@ -302,6 +296,8 @@ class B2LabEnv(DirectRLEnv):
         self.swing_clearance_hold_steps[env_ids] = 0
         self.swing_clearance_stumbled[env_ids] = False
         self.reward_container.com_shift_guide.reset(env_ids)
+        self.reward_container.foot_residual_orientation.reset(env_ids)
+        self.reward_container.step_up_guide.reset(env_ids)
         self.prev_foot_positions_mean[env_ids] = 0.0
         self.foot_velocity_mean[env_ids] = 0.0
         self.gait_types[env_ids] = torch.randint(0, 1, (len(env_ids),), device=self.device)
@@ -436,6 +432,7 @@ class B2LabEnv(DirectRLEnv):
             self.scene.update(dt=self.physics_dt)
             # history 길이(3)보다 decimation(4)이 길어도 첫 서브스텝 충돌을 놓치지 않는다.
             self.reward_container.accumulate_swing_clearance_contact()
+            self.reward_container.accumulate_step_up_contact()
 
         self.episode_length_buf += 1
         self.common_step_counter += 1
@@ -751,6 +748,10 @@ class B2LabEnv(DirectRLEnv):
         self.cost_buf = torch.stack(costs, dim=-1)
 
     def _resample_commands(self, env_ids):
+        stop_probability = self.cfg.commands.zero_command_probability
+        turn_probability = self.cfg.commands.in_place_turn_probability
+        if not (stop_probability >= 0.0 and turn_probability >= 0.0 and stop_probability + turn_probability <= 1.0):
+            raise ValueError("Stop and in-place turn probabilities must be nonnegative and sum to at most one")
         self._commands[env_ids, 0] = torch_rand_float(
             self.command_ranges["lin_vel_x"][0], self.command_ranges["lin_vel_x"][1],(len(env_ids), 1), device=self.device).squeeze(1)
 
@@ -764,11 +765,28 @@ class B2LabEnv(DirectRLEnv):
             self._commands[env_ids, 2] = torch_rand_float(
                 self.command_ranges["ang_vel_yaw"][0], self.command_ranges["ang_vel_yaw"][1],(len(env_ids), 1), device=self.device).squeeze(1)
 
-        zero_command_mask = (
-            torch.rand(len(env_ids), device=self.device) < self.cfg.commands.zero_command_probability
-        )
+        # Disjoint categories: 5% stop, 20% in-place yaw, 75% original sampling.
+        category = torch.rand(len(env_ids), device=self.device)
+        zero_command_mask = category < stop_probability
+        if not self.cfg.commands.heading_command and turn_probability > 0.0:
+            turn_mask = (category >= stop_probability) & (category < stop_probability + turn_probability)
+            turn_ids = env_ids[turn_mask]
+            # Uniform over the existing yaw range, excluding the zero-command
+            # deadband. Handle one-sided ranges without inventing a direction.
+            yaw_min, yaw_max = self.command_ranges["ang_vel_yaw"]
+            threshold = self.cfg.commands.zero_command_threshold
+            negative_span = max(min(yaw_max, -threshold) - yaw_min, 0.0)
+            positive_start = max(yaw_min, threshold)
+            positive_span = max(yaw_max - positive_start, 0.0)
+            if negative_span + positive_span <= 0.0:
+                raise ValueError("In-place turns require a yaw range outside the zero-command deadband")
+            sample = torch.rand(len(turn_ids), device=self.device) * (negative_span + positive_span)
+            self._commands[turn_ids, :2] = 0.0
+            self._commands[turn_ids, 2] = torch.where(
+                sample < negative_span, yaw_min + sample, positive_start + (sample - negative_span),
+            )
 
-        # 5% mask 밖에서 우연히 세 command가 모두 threshold 안에 들어오는 경우는
+        # 정지 mask 밖에서 우연히 세 command가 모두 threshold 안에 들어오는 경우는
         # x command를 경계값으로 밀어 zero-command 판정에서 제외한다.
         accidental_zero_mask = (~zero_command_mask) & (
             self._commands[env_ids, :3].abs() < self.cfg.commands.zero_command_threshold

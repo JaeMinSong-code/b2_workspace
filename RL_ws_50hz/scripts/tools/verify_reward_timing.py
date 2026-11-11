@@ -6,7 +6,7 @@ import unittest
 
 import torch
 
-from verify_contact_liftoff import TASK, Reward, CFG
+from verify_contact_liftoff import TASK, Reward, CFG, StepUpGuide, FootResidualOrientation
 
 
 tree = ast.parse((TASK / 'b2_lab_env.py').read_text())
@@ -26,10 +26,15 @@ class TimingEnv(namespace['EnvMethods']):
         self.dt = .02
         self.physics_dt = .005
         self.cfg = NS(action_noise_model=None, decimation=4, events=None,
-                      sim=NS(render_interval=4), foot_radius=.04, rewards=CFG)
+                      sim=NS(render_interval=4), foot_radius=.04, rewards=CFG,
+                      commands=NS(zero_command_threshold=.05))
         self._feet_ids = [0, 1, 2, 3]
         self._feet_ids_contact = [3, 0, 2, 1]
-        self._robot = NS(data=NS(body_pos_w=torch.zeros(2, 4, 3), body_lin_vel_w=torch.zeros(2, 4, 3)))
+        self._robot = NS(data=NS(body_pos_w=torch.zeros(2, 4, 3), body_lin_vel_w=torch.zeros(2, 4, 3),
+                                root_pos_w=torch.zeros(2, 3),
+                                root_quat_w=torch.tensor([[1., 0., 0., 0.]]).repeat(2, 1)))
+        self._commands = torch.tensor([[.5, 0., 0.]]).repeat(2, 1)
+        self.desired_contact_states = torch.ones(2, 4)
         self._robot.data.body_pos_w[..., 2] = .24
         self._robot.data.body_lin_vel_w[..., 2] = -1.
         self._height_scanner = NS(data=NS(pos_w=torch.tensor([[0., 0., .55]]*2), ray_hits_w=torch.zeros(2, 4, 3)))
@@ -52,6 +57,8 @@ class TimingEnv(namespace['EnvMethods']):
         self._sim_step_counter = 0
         self.observation_calls = 0
         self.reward_container = Reward(self)
+        self.reward_container.step_up_guide = StepUpGuide(2, 'cpu', CFG)
+        self.reward_container.foot_residual_orientation = FootResidualOrientation(2, 'cpu', self.dt, CFG)
         self.extras = {'observations': {}}
         self.sim = NS(has_gui=lambda: False, has_rtx_sensors=lambda: False, step=self.physics_step)
         self.scene = NS(has_rtx_sensors=lambda: False, write_data_to_sim=lambda: None, update=lambda dt: None)
@@ -77,7 +84,7 @@ class TimingEnv(namespace['EnvMethods']):
     def compute_reward(self):
         assert self.observation_calls == 0
         self.reward_container.update_swing_clearance_hold()
-        self.rew_buf = self.reward_container._reward_contact_vel()
+        self.rew_buf = self.reward_container._reward_contact_vel_rough()
 
     def compute_cost(self):
         self.cost_height = self.com_height.clone()
@@ -96,7 +103,7 @@ class RewardTimingTests(unittest.TestCase):
     def test_actual_step_catches_first_substep_collision_and_current_landing(self):
         env = TimingEnv()
         # Old height .20 would suppress the 1cm landing gate to effectively zero.
-        torch.testing.assert_close(env.reward_container._reward_contact_vel(), torch.zeros(2))
+        torch.testing.assert_close(env.reward_container._reward_contact_vel_rough(), torch.zeros(2))
         env.step(torch.zeros(2, 12))
         self.assertEqual(env.swing_clearance_hold_steps.tolist(), [50, 0])
         self.assertFalse(env._contact_sensor.data.net_forces_w_history.any())

@@ -1,178 +1,190 @@
-# Extreme Parkour on visionRL_ws_50hz — implementation notes
+# B2 Extreme Parkour — implementation and status
 
-Implements the two-phase **Extreme Parkour** pipeline (Cheng et al., ICRA 2024)
-on the B2 quadruped (IsaacLab direct workflow + rsl_rl_2.3.3). The existing
-velocity-tracking / CENet pipeline is left fully intact — everything here is
-additive (new files + subclasses + a couple of tiny additive edits).
+This workspace now contains one B2 parkour pipeline: a height-scan PPO teacher
+and a depth-image student. The old velocity-tracking/CENet task, constraint costs,
+and library-selection branches have been removed.
 
-> Status: code is written and the **rsl_rl modules are numerically verified**
-> (forward passes, shapes, PPO interface). The IsaacLab env pieces compile but
-> are **not yet validated in sim** (no GPU/sim here). See "Validation checklist".
+## Code layout
 
----
+```text
+source/B2_Lab/B2_Lab/tasks/direct/b2_lab/
+├── __init__.py                  # registers B2-Parkour
+├── b2_lab_env.py                # B2LabEnv, directly inherits DirectRLEnv
+├── b2_lab_env_cfg.py            # B2LabEnvCfg + obstacle-terrain variant
+├── b2quad_reward.py             # B2Reward: parkour rewards only
+└── agents/
+    ├── rsl_rl_ppo_cfg.py        # B2LabPPORunnerCfg + ParkourActorCriticCfg
+    └── vecenv_wrapper.py       # standard RSL-RL observation/reward/done/extras
 
-## 1. The two phases
-
-**Phase 1 — teacher (privileged, scandots).** An MLP policy that observes
-proprioception + a heightmap scandots scan + privileged latents, trained with
-**PPO**. Encoders: scandots encoder, privileged encoder, and a history/RMA
-adaptation encoder. Reward = goal-velocity tracking + yaw tracking + a set of
-regularizers (see §4).
-
-**Phase 2 — student (depth vision).** A CNN+GRU depth backbone predicts the
-teacher's scandots latent (and the yaw) from a single forward depth image; the
-student actor is distilled to match the teacher's actions. This is the
-teacher→student distillation from the paper.
-
----
-
-## 2. Observation contract (the "policy" vector, 675-dim)
-
-The env packs a single flat vector (Extreme-Parkour layout):
-
+scripts/rsl_rl/
+├── train_b2.py                  # Phase 1 teacher PPO
+├── train_parkour_vision.py      # Phase 2 depth distillation
+├── play_b2.py                   # teacher, student, or teacher ONNX playback
+├── deploy.py                    # TorchScript / optional ONNX export, no simulator
+├── policy_io.py                 # checkpoint loading and inference/export modules
+├── runtime.py                   # shared workspace paths and configuration helpers
+├── cli_args.py                  # shared CLI options
+├── hydra_output.py              # Hydra records beside the model
+└── play_logger.py               # optional robot-state plots
 ```
-[ proprio(49) | scandots(121) | priv_explicit(3) | priv_latent(33) | history(10*49=490) ]  = 696
+
+The only task ID is `B2-Parkour`. All scripts use the local
+`source/rsl_rl_2.3.3` library. `--parkour`, `--task B2`, and `--rsl_rl_type` are
+no longer needed or accepted. The old `play_onnx.py`, `data_save_play.py`, and
+CENet exporters have been removed; their applicable playback/export operations
+are handled by `play_b2.py` and `deploy.py`.
+
+## Observation and action contracts
+
+The teacher policy and critic both receive 696 values:
+
+```text
+proprio(49) | scandots(121) | explicit velocity(3) | privileged(33) | history(490)
 ```
-(scandots = 11x11 height-scan grid, not 10x10 — GridPattern includes endpoints.)
 
-- **proprio(49)**: `[ang_vel*0.25 (3), projected_gravity (3), (cmd_vel, delta_yaw, delta_next_yaw) (3),
-  joint_pos-default (12), joint_vel*0.05 (12), last_action (12), gait_clock (4)]`.
-  The depth backbone predicts `(delta_yaw, delta_next_yaw)` and overwrites indices **[7:9]**.
-- **scandots(100)**: existing 10×10 `height_scanner` ray grid (ground-relative, clipped).
-- **priv_explicit(3)**: base linear velocity (`root_lin_vel_b*2`).
-- **priv_latent(33)**: existing `privileged_obs_buf` (foot contact, friction, actuator gains, CoM height).
-- **history(490)**: 10-step history of the parkour proprio (its own buffer, separate from the base env's).
+- Proprioception: angular velocity ×0.25, projected gravity,
+  `(speed, delta_yaw, delta_next_yaw)`, joint-position offsets,
+  joint velocity ×0.05, previous action, and four gait-clock values.
+- Scandots: an 11×11 height grid; the ray pattern includes its endpoints.
+- Explicit velocity: body-frame base linear velocity ×2.
+- Privileged features: foot contacts, friction, actuator gains, and CoM height.
+- History: ten proprioception frames. There is only one history buffer.
+- Depth: normalized to [0, 1] after clipping to [0.05, 2.0] meters, shape 58×87.
+  The depth network replaces proprioception yaw slots `[7:9]` for student actions.
 
-`ActorCriticParkour` slices this internally and encodes scandots/priv/history.
-Critic uses the same 675 vector (symmetric privileged critic).
+The refactor preserves the effective parkour observation construction (clean
+proprioception). The old noisy CENet observations were unused by the parkour
+policy and have been removed, along with their duplicate buffers.
 
----
+The actor outputs 12 raw actions. The environment clips them and applies the
+existing joint-position action scale: 0.25, with a ×0.5 factor for hip joints.
+The physics step is 200 Hz and the policy step is 50 Hz.
 
-## 3. Files
+The environment now returns `(observations, reward, terminated, truncated, extras)`;
+the RSL-RL wrapper returns `(observations, reward, dones, extras)`. Cost values
+are neither calculated nor passed through PPO.
 
-> **Runner bugfix (important):** `runners/on_policy_runner.py` rollout loop did
-> not update `actor_obs`/`critic_obs` after `env.step` (it computed a normalized
-> `obs` and discarded it), so PPO acted on the initial observation for the whole
-> rollout and bootstrapped returns incorrectly. Fixed to reassign both each step.
-> Only affects the `original` (rsl_rl_2.3.3) path used by parkour.
+## Running
 
-### New — rsl_rl_2.3.3 (the "learning structure")
-- `source/rsl_rl_2.3.3/rsl_rl/modules/actor_critic_parkour.py`
-  - `ActorCriticParkour` (teacher; PPO-compatible policy) + `StateHistoryEncoder` (RMA).
-- `source/rsl_rl_2.3.3/rsl_rl/modules/depth_backbone.py`
-  - `DepthOnlyFCBackbone` (CNN) + `RecurrentDepthBackbone` (CNN+GRU, outputs scan latent + yaw).
-- Edited `modules/__init__.py` and `runners/on_policy_runner.py` (import + register the class
-  so the runner's `eval(class_name)` finds `ActorCriticParkour`).
+Activate the existing `env_parkour_50gpu` environment. Examples below run from
+the workspace root; output paths are independent of the current directory.
 
-### New — B2_Lab (depth + reward + env)
-- `.../b2_lab/b2quad_parkour_reward.py` — `B2quadParkourReward` (14 EP reward terms).
-- `.../b2_lab/b2_lab_parkour_env_cfg.py` — `B2LabParkourEnvCfg` (depth camera, obs dims, EP reward scales).
-- `.../b2_lab/b2_lab_parkour_env.py` — `B2LabParkourEnv` (depth camera, goal/yaw, parkour obs assembly).
-- Edited `b2_lab_env.py::_prepare_reward_function` — register the parkour reward container (additive).
-- Edited `agents/rsl_rl_ppo_cfg.py` — `ParkourActorCriticCfg` + `B2LabParkourPPORunnerCfg`.
-- Edited `tasks/direct/__init__.py` — register gym task **`B2-Parkour`**.
-
-### New / edited — scripts
-- Edited `scripts/rsl_rl/train_b2.py` — `--parkour` flag swaps env+agent cfg and forces `--rsl_rl_type original`.
-- New `scripts/rsl_rl/train_parkour_vision.py` — Phase-2 depth distillation.
-
----
-
-## 4. Rewards (weights = reference EP, per second; env multiplies by dt)
-
-| term | weight | note |
-|---|---|---|
-| tracking_goal_vel | +1.5 | velocity projected on goal dir, capped at cmd_vel |
-| tracking_yaw | +0.5 | exp(-|delta_yaw|) |
-| lin_vel_z | -1.0 | |
-| ang_vel_xy | -0.05 | |
-| orientation | -1.0 | |
-| dof_acc | -2.5e-7 | |
-| torques | -1e-5 | |
-| delta_torques | -1e-7 | uses `last_torques` |
-| action_rate | -0.1 | L2 norm of action delta |
-| hip_pos | -0.5 | hip joint deviation |
-| dof_error | -0.04 | all-joint deviation |
-| collision | -10.0 | contact on base/thigh/calf |
-| feet_stumble | -1.0 | horizontal >> vertical foot force |
-| feet_edge | -1.0 | **inactive** until terrain exposes `env.feet_at_edge` |
-| termination | -1.0 | non-timeout resets |
-
-`tracking_sigma = 0.2`.
-
----
-
-## 5. How to run
-
-**Phase 1 (teacher):**
 ```bash
-cd visionRL_ws_50hz/scripts/rsl_rl
-python train_b2.py --parkour --num_envs 4096
-# -> logs/rsl_rl/b2_original/<date>/  (experiment_name b2_parkour)
+# Teacher: plane by default; add --terrain for obstacle curriculum.
+python scripts/rsl_rl/train_b2.py --num_envs 4096 --terrain --headless
+
+# Resume a teacher, including a checkpoint from the former b2_original directory.
+python scripts/rsl_rl/train_b2.py --terrain --headless --resume \
+    --checkpoint /absolute/path/to/model_20000.pt
+
+# Depth student. Cameras are enabled automatically.
+python scripts/rsl_rl/train_parkour_vision.py --num_envs 256 --terrain --headless \
+    --teacher_ckpt /absolute/path/to/model_20000.pt
+
+# Play teacher / student. Add --plot to save robot-state plots.
+python scripts/rsl_rl/play_b2.py --terrain --checkpoint /absolute/path/to/model_20000.pt
+python scripts/rsl_rl/play_b2.py --terrain --checkpoint /absolute/path/to/model_20000.pt \
+    --depth_checkpoint /absolute/path/to/depth_1200.pt
+
+# Export the complete actor with its encoders (TorchScript, optionally ONNX).
+python scripts/rsl_rl/deploy.py --checkpoint /absolute/path/to/model_20000.pt --onnx
+python scripts/rsl_rl/deploy.py --checkpoint /absolute/path/to/model_20000.pt \
+    --depth_checkpoint /absolute/path/to/depth_1200.pt --hist_encoding
+
+# Play an exported teacher ONNX policy (requires onnxruntime).
+python scripts/rsl_rl/play_b2.py --terrain --onnx /absolute/path/to/policy.onnx
 ```
 
-**Phase 2 (vision student):**
+Teacher and student training print progress every 10 iterations by default;
+`--log_interval 1` restores per-iteration console output. Teacher TensorBoard
+metrics are still recorded every iteration. Episode metrics are emitted once per
+reset step, without duplicated reward entries, and the logged total includes the
+termination reward.
+
+`--hist_encoding` selects the RMA history encoder in student training, playback,
+and export. It replaces the privileged latent encoder, **not all privileged
+inputs**: explicit base velocity remains required. The depth backbone also still
+receives the full proprioception vector, including the goal-yaw slots. Real-robot
+input estimation/integration remains separate work.
+
+The export writes `policy.pt`, optional `policy.onnx`, and `policy.json` containing
+the input/output contract. Vision export exposes GRU hidden state explicitly;
+reset each environment's hidden state on episode reset. These are inference
+models, not the former CENet motor-control deployment bundle.
+
+## Output locations
+
+```text
+<workspace>/logs/rsl_rl/
+├── b2_parkour/<run>/
+│   ├── model_*.pt
+│   ├── events.out.tfevents.*
+│   ├── params/{env,agent,args}.yaml
+│   └── hydra/play_b2_<timestamp>/{.hydra/, hydra.log}
+└── b2_parkour_vision/<run>/
+    ├── depth_*.pt
+    ├── params/{env,agent,args}.yaml
+    └── hydra/play_b2_<timestamp>/...
+```
+
+Playback Hydra records are saved inside the selected model's directory.
+ONNX playback uses the ONNX file's directory. Explicit Hydra output overrides
+remain available. Training does not invoke Hydra; it saves configuration snapshots
+under `params/` beside checkpoints. Export defaults to `<checkpoint_stem>_export/`
+inside the checkpoint directory.
+
+Existing checkpoints/logs are not moved. For old `b2_original` runs, pass an
+explicit checkpoint path. New student checkpoints record the teacher path and
+history-encoding mode and save the final iteration even when it is not a multiple
+of 100. Old depth-only checkpoints remain readable when a teacher path is supplied.
+
+The November 5 cleanup removed 57 historical `.log` files (49,917,343 bytes),
+including the root console captures and old Hydra logs. All 231 checkpoint and
+TensorBoard files were preserved. The scripts do not create the old root console
+capture filenames themselves; new playback Hydra records remain beside models.
+
+The same cleanup removed the unused example UI, obsolete STQ conversion settings,
+unused terrain presets, dead reward/foot-clearance buffers, and the custom recursive
+configuration conversion helper. The active terrain parameters and policy math
+are unchanged. Playback and export share one teacher/student loader; new student
+checkpoints include depth geometry and normalization range. Student training loads
+the frozen teacher directly without constructing an unused PPO optimizer/rollout.
+
+## Validation and remaining work
+
+Historical simulator validation used Isaac Sim 5.1 on RTX 5090 in
+`env_parkour_50gpu`. It verified teacher PPO, reward signs, RMA adaptation loss
+(0.043 → 0.002), obstacle curriculum, foot-edge rewards, depth rendering,
+student action/scan/yaw losses, and GRU resets.
+
+Before deletion, the historical logs showed work beyond the original smoke runs: teacher output reaches
+iteration 19999/20000 (about 9 h 37 min), and student output reaches iteration
+1227 with a `depth_1200.pt` save message. These records do not establish convergence
+or successful obstacle traversal. The actual `model_19999.pt` and `depth_1200.pt`
+files under `scripts/rsl_rl/logs/rsl_rl/` were subsequently loaded and produced
+finite teacher actions and depth latents in CPU validation.
+
+The consolidation is checked on CPU: unchanged 696-dimensional observations and
+history against the previous implementation, checkpoint loading, teacher/RMA/vision
+inference equivalence, TorchScript and teacher/student ONNX parity, and PPO rollout/update
+with the cost-free interface. Full simulator regression remains necessary because
+the current session cannot access a working NVIDIA driver.
+
+The November 5 cleanup also verified unchanged observations and all 15 reward
+terms against the pre-cleanup code. Nine CPU regression tests cover teacher/student
+loading, recorded depth geometry, inference/export, yaw gradients, logging, config
+immutability, checkpoint selection, and PPO with and without a log writer.
+
+Run the CPU regression suite in `env_parkour_50gpu` with:
+
 ```bash
-python train_parkour_vision.py --num_envs 256 --enable_cameras \
-    --teacher_ckpt /abs/path/to/phase1/model_XXXX.pt
+python -m unittest discover -s scripts/tests -v
 ```
 
-Both use `rsl_rl_2.3.3`. Phase 2 needs `--enable_cameras` (RTX depth sensor).
+Remaining work:
 
----
-
-## 6. Status of features (updated after sim validation)
-
-1. **Goal system = world-space forward waypoints (DONE).** Each env lays out
-   `num_goals` waypoints along +x from spawn; `target_yaw`/`delta_yaw`/`goal_dir`
-   are computed from the actual next goal, and the robot advances goals as it
-   reaches them (`cfg.goals`). Works on plane and obstacle terrain.
-   *Remaining refinement:* goals are a straight forward line, not aligned to
-   specific obstacle geometry (would need custom terrain functions that export
-   per-obstacle goal positions).
-2. **RMA history encoder is now trained in Phase 1 (DONE).** PPO adds an
-   `adaptation` loss (regress history latent → detached priv latent), gated by
-   `hasattr(policy, "adaptation_loss")` so vanilla ActorCritic is unaffected.
-   Verified decreasing in sim (0.043 → 0.002). Phase 2 can run `--hist_encoding`
-   for a deployable (priv-free) student.
-3. **`feet_edge` is active (DONE).** Detected from the per-ray height spread of the
-   foot scanner (`cfg.goals.edge_threshold`); ~0 on plane, non-zero on obstacle
-   terrain (verified -0.026).
-4. **Depth camera intrinsics/mount** (`focal_length`, `horizontal_aperture`, `rot`,
-   position) are reasonable defaults — still **tune to the real B2 RealSense mount**.
-5. Costs (B2quadCost) still compute but are **ignored** by PPO. Harmless; can be
-   disabled for speed.
-
-Obstacle-terrain training: `train_b2.py --parkour --terrain` (uses
-`B2LabParkourTerrainEnvCfg`, curriculum stairs/boxes/slopes). Plane is the default
-`--parkour` for fast iteration.
-
----
-
-## 7. Validation (DONE in sim — env `env_parkour_50gpu`, RTX 5090, IsaacSim 5.1)
-
-Conda env: cloned `env_isaaclab_50gpu` → `env_parkour_50gpu`, then
-`pip install -e source/B2_Lab --no-deps` (repoints B2_Lab to visionRL_ws_50hz).
-
-- [x] `train_b2.py --parkour --num_envs 512` runs; builds `ActorCriticParkour`
-      (`actor_in=104, critic_in=696`); PPO losses print; ~2000 steps/s.
-- [x] Reward signal healthy & correct sign: `tracking_goal_vel`/`tracking_yaw`
-      positive, `collision`/`orientation` negative.
-- [x] RMA `adaptation` loss trains and decreases (0.043 → 0.002).
-- [x] `--terrain` obstacle variant runs; `feet_edge` activates (−0.026);
-      `Curriculum/terrain_level` logged.
-- [x] Phase-2 `train_parkour_vision.py` runs end-to-end from a teacher ckpt:
-      depth camera renders, `action/scan/yaw` distillation losses compute, env
-      steps with student actions, GRU hidden resets.
-- [x] `@configclass` accepts the list defaults in `ParkourActorCriticCfg`.
-
-### Bugs found & fixed during validation
-- `num_scan` was 100 but the height scanner yields **121** (11x11). Fixed in cfg +
-  policy cfg.
-- Runner rollout never updated `actor_obs`/`critic_obs` after `env.step` → fixed.
-
-### Not yet exercised
-- Long training to convergence (only short smoke runs).
-- Phase-2 `--hist_encoding` deployable path end-to-end (the history encoder itself
-  is validated numerically + trained via RMA; the flag just swaps which encoder
-  feeds the actor).
+- Simulator regression after consolidation, including reset behavior and terrain.
+- Evaluate teacher/student traversal performance and convergence.
+- Validate the complete RMA student path in simulation and on deployment inputs.
+- Tune depth camera intrinsics and pose to the real B2 RealSense mount.
+- Align waypoints to obstacle geometry; currently they form a forward line.

@@ -32,16 +32,33 @@ class AuxiliaryNetworks(nn.Module):
         height_encoder_hidden_dims=[80, 60],
         cenet_encoder_hidden_dims=(128, 64),
         cenet_decoder_hidden_dims=(64, 128),
+        height_decoder_hidden_dims=(64, 128),
+        architecture="history_encoder",
         **kwargs,
     ):
         super().__init__()
 
         activation = nn.ELU()
-        init_noise_std=1.0,
+        if architecture == "cenet":
+            # Same module names, dimensions and registration order as legacy CENet.
+            self.cenet_v_dim = kwargs["velocity_estimator_output_dim"]
+            self.cenet_z_dim = cenet_z_dim
+            self.cenet_code_dim = self.cenet_v_dim + self.cenet_z_dim
+            self.cenet_in_dim = num_cenet_obs_history
+            self.cenet_encoder = build_mlp(
+                self.cenet_in_dim, cenet_encoder_hidden_dims, activation=activation,
+            )
+            enc_out_dim = cenet_encoder_hidden_dims[-1]
+            self.cenet_mean_vel = nn.Linear(enc_out_dim, self.cenet_v_dim)
+            self.cenet_mean_latent = nn.Linear(enc_out_dim, self.cenet_z_dim)
+            self.cenet_logvar_latent = nn.Linear(enc_out_dim, self.cenet_z_dim)
+            self.cenet_decoder = build_mlp(
+                self.cenet_code_dim, cenet_decoder_hidden_dims, num_cenet_obs, activation,
+            )
+            return
+        if architecture != "history_encoder":
+            raise ValueError(f"Unknown auxiliary architecture: {architecture}")
 
-        # # CENet만 사용 중 — 아래 estimator/encoder들은 ppo_historyencoder용.
-        # # 파라미터가 checkpoint에 저장되지 않도록 주석 처리 (ppo_historyencoder로
-        # # 되돌릴 때는 이 블록과 아래 infer_* 메서드들을 함께 복구할 것)
         self.velocity_estimator = build_mlp(
             num_velocity_estimator_obs,
             velocity_estimator_hidden_dims,
@@ -63,31 +80,13 @@ class AuxiliaryNetworks(nn.Module):
             activation,
         )
 
-        # self.cenet_v_dim = kwargs["velocity_estimator_output_dim"]
-        # self.cenet_z_dim = cenet_z_dim
-        # self.cenet_code_dim = self.cenet_v_dim + self.cenet_z_dim
-        # self.cenet_in_dim = num_cenet_obs_history
-
-        # self.cenet_encoder = build_mlp(
-        #     self.cenet_in_dim,
-        #     cenet_encoder_hidden_dims,
-        #     out_dim=None,
-        #     activation=activation,
-        # )
-        # enc_out_dim = cenet_encoder_hidden_dims[-1]
-
-        # self.cenet_mean_vel = nn.Linear(enc_out_dim, self.cenet_v_dim)
-        # # self.cenet_logvar_vel = nn.Linear(enc_out_dim, self.cenet_v_dim)
-
-        # self.cenet_mean_latent = nn.Linear(enc_out_dim, self.cenet_z_dim)
-        # self.cenet_logvar_latent = nn.Linear(enc_out_dim, self.cenet_z_dim)
-
-        # self.cenet_decoder = build_mlp(
-        #     self.cenet_code_dim,
-        #     cenet_decoder_hidden_dims,
-        #     out_dim=num_cenet_obs,
-        #     activation=activation,
-        # )
+        # Training-only head: the actor still consumes the history latent.
+        self.height_decoder = build_mlp(
+            kwargs["priv_encoder_output_dim"],
+            height_decoder_hidden_dims,
+            num_height_encoder_obs,
+            activation,
+        )
 
     @staticmethod
     # not used at the moment
@@ -131,7 +130,9 @@ class AuxiliaryNetworks(nn.Module):
         # logvar_vel = self.cenet_logvar_vel(h)
 
         mean_latent = self.cenet_mean_latent(h)
-        logvar_latent = self.cenet_logvar_latent(h)
+        # Both sampling and the KL loss exponentiate log-variance. Bound it before
+        # either use so rare observations cannot overflow the VAE or Adam moments.
+        logvar_latent = self.cenet_logvar_latent(h).clamp(-10.0, 10.0)
         # vel = self._reparameterise(mean_vel, logvar_vel) 
         vel = mean_vel
         latent = self._reparameterise(mean_latent, logvar_latent)

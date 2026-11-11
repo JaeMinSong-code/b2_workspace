@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import copy
 import os
 import statistics
 import time
@@ -30,9 +31,9 @@ class OnPolicyRunner:
     """On-policy runner for training and evaluation."""
 
     def __init__(self, env: VecEnv, train_cfg: dict, log_dir: str | None = None, device="cpu"):
-        self.cfg = train_cfg
-        self.alg_cfg = train_cfg["algorithm"]
-        self.policy_cfg = train_cfg["policy"]
+        self.cfg = copy.deepcopy(train_cfg)
+        self.alg_cfg = dict(self.cfg["algorithm"])
+        self.policy_cfg = dict(self.cfg["policy"])
         self.device = device
         self.env = env
 
@@ -48,12 +49,19 @@ class OnPolicyRunner:
             raise ValueError(f"Training type not found for algorithm {self.alg_cfg['class_name']}.")
 
         # resolve dimensions of observations
-        obs, extras = self.env.get_observations()
+        _, extras = self.env.get_observations()
         num_actor_obs = extras["observations"]["policy"].shape[1]
         num_critic_obs = extras["observations"]["critic_obs"].shape[1]
 
-        # evaluate the policy class
-        policy_class = eval(self.policy_cfg.pop("class_name"))
+        policy_classes = {
+            cls.__name__: cls for cls in (
+                ActorCritic, ActorCriticParkour, ActorCriticRecurrent, StudentTeacher, StudentTeacherRecurrent
+            )
+        }
+        policy_name = self.policy_cfg.pop("class_name")
+        if policy_name not in policy_classes:
+            raise ValueError(f"Unknown policy class: {policy_name}")
+        policy_class = policy_classes[policy_name]
         policy: ActorCritic | ActorCriticRecurrent | StudentTeacher | StudentTeacherRecurrent = policy_class(
             num_actor_obs, num_critic_obs, self.env.num_actions, **self.policy_cfg
         ).to(self.device)
@@ -70,7 +78,7 @@ class OnPolicyRunner:
             self.alg_cfg["symmetry_cfg"]["_env"] = env
 
         # initialize algorithm
-        alg_class = eval(self.alg_cfg.pop("class_name"))
+        alg_class = {"PPO": PPO, "Distillation": Distillation}[self.alg_cfg.pop("class_name")]
         self.alg: PPO | Distillation = alg_class(
             policy, device=self.device, **self.alg_cfg, multi_gpu_cfg=self.multi_gpu_cfg
         )
@@ -100,16 +108,18 @@ class OnPolicyRunner:
         self.disable_logs = self.is_distributed and self.gpu_global_rank != 0
         self.log_dir = log_dir
         self.writer = None
+        self.log_interval = int(self.cfg.get("log_interval", 10))
+        if self.log_interval < 1:
+            raise ValueError("log_interval must be positive")
+        if self.cfg.get("logger", "tensorboard").lower() != "tensorboard":
+            raise ValueError("This runner uses TensorBoard logging")
         self.tot_timesteps = 0
         self.tot_time = 0
         self.current_learning_iteration = 0
         self.git_status_repos = [rsl_rl.__file__]
 
     def learn(self, num_learning_iterations: int, init_at_random_ep_len: bool = False):  # noqa: C901
-        if self.log_dir is not None and self.writer is None:
-            # Launch either Tensorboard or Neptune & Tensorboard summary writer(s), default: Tensorboard.
-            self.logger_type = self.cfg.get("logger", "tensorboard")
-            self.logger_type = self.logger_type.lower()
+        if self.log_dir is not None and not self.disable_logs and self.writer is None:
             self.writer = TensorboardSummaryWriter(log_dir=self.log_dir, flush_secs=10)
 
         if self.training_type == "distillation" and not self.alg.policy.loaded_teacher:
@@ -124,12 +134,10 @@ class OnPolicyRunner:
         _, obs_dict = self.env.get_observations()
         actor_obs = obs_dict["observations"]["policy"].to(self.device)
         critic_obs = obs_dict["observations"]["critic_obs"].to(self.device)
-        actor_obs, critic_obs = actor_obs.to(self.device), critic_obs.to(self.device)
         self.train_mode()  # switch to train mode (for dropout for example)
 
         # Book keeping
         ep_infos = []
-        command_infos = []
         rewbuffer = deque(maxlen=100)
         lenbuffer = deque(maxlen=100)
         cur_reward_sum = torch.zeros(self.env.num_envs, dtype=torch.float, device=self.device)
@@ -154,13 +162,9 @@ class OnPolicyRunner:
             with torch.inference_mode():
                 for _ in range(self.num_steps_per_env):
                     actions = self.alg.act(actor_obs, critic_obs)
-                    obs_dict, rewards, costs, dones, infos = self.env.step(actions.to(self.device))
-                    rewards, costs, dones = rewards.to(self.device), costs.to(self.device), dones.to(self.device)
-                    # advance the rollout observations (bugfix: previously the
-                    # normalized obs was computed but actor_obs/critic_obs were
-                    # never updated, so the policy acted on the initial obs for
-                    # the whole rollout and compute_returns bootstrapped wrongly).
-                    actor_obs = self.obs_normalizer(obs_dict)
+                    obs_dict, rewards, dones, infos = self.env.step(actions.to(self.device))
+                    rewards, dones = rewards.to(self.device), dones.to(self.device)
+                    actor_obs = self.obs_normalizer(obs_dict.to(self.device))
                     critic_obs = self.privileged_obs_normalizer(
                         infos["observations"]["critic_obs"].to(self.device)
                     )
@@ -172,15 +176,10 @@ class OnPolicyRunner:
                     intrinsic_rewards = self.alg.intrinsic_rewards if self.alg.rnd else None
 
                     # book keeping
-                    if self.log_dir is not None:
-                        if "episode" in infos:
-                            ep_infos.append(infos["episode"])
-                        elif "log" in infos:
-                            ep_infos.append(infos["log"])
-                        if "Episode_Reward" in infos["log"]:
-                            ep_infos.append(infos["log"]["Episode_Reward"])
-                        if "Command" in infos["log"]:
-                            command_infos.append(infos["log"]["Command"])
+                    if self.log_dir is not None and not self.disable_logs:
+                        episode_info = infos.get("episode", infos.get("log"))
+                        if episode_info:
+                            ep_infos.append(episode_info)
                         # Update rewards
                         if self.alg.rnd:
                             cur_ereward_sum += rewards
@@ -229,9 +228,9 @@ class OnPolicyRunner:
             # Clear episode infos
             ep_infos.clear()
             # Save code state
-            if it == start_iter and not self.disable_logs:
+            if it == start_iter and self.log_dir is not None and not self.disable_logs:
                 # obtain all the diff files
-                git_file_paths = store_code_state(self.log_dir, self.git_status_repos)
+                store_code_state(self.log_dir, self.git_status_repos)
 
         # Save the final model after training
         if self.log_dir is not None and not self.disable_logs:
@@ -246,9 +245,7 @@ class OnPolicyRunner:
         iteration_time = locs["collection_time"] + locs["learn_time"]
 
         # -- Episode info
-        ep_string = ""
         ep_string = self.log_info_block(locs["ep_infos"], "Episode", self.writer, self.device, locs["it"], pad)
-        ep_string += self.log_info_block(locs["command_infos"], "Command", self.writer, self.device, locs["it"], pad)
 
         mean_std = self.alg.policy.action_std.mean()
         fps = int(collection_size / (locs["collection_time"] + locs["learn_time"]))
@@ -276,18 +273,18 @@ class OnPolicyRunner:
             # everything else
             self.writer.add_scalar("Train/mean_reward", statistics.mean(locs["rewbuffer"]), locs["it"])
             self.writer.add_scalar("Train/mean_episode_length", statistics.mean(locs["lenbuffer"]), locs["it"])
-            if self.logger_type != "wandb":  # wandb does not support non-integer x-axis logging
-                self.writer.add_scalar("Train/mean_reward/time", statistics.mean(locs["rewbuffer"]), self.tot_time)
-                self.writer.add_scalar(
-                    "Train/mean_episode_length/time", statistics.mean(locs["lenbuffer"]), self.tot_time
-                )
+            self.writer.add_scalar("Train/mean_reward/time", statistics.mean(locs["rewbuffer"]), self.tot_time)
+            self.writer.add_scalar("Train/mean_episode_length/time", statistics.mean(locs["lenbuffer"]), self.tot_time)
 
-        str = f" \033[1m Learning iteration {locs['it']}/{locs['tot_iter']} \033[0m "
+        if locs["it"] % self.log_interval != 0 and locs["it"] != locs["tot_iter"] - 1:
+            return
+
+        iteration_title = f" \033[1m Learning iteration {locs['it']}/{locs['tot_iter']} \033[0m "
 
         if len(locs["rewbuffer"]) > 0:
             log_string = (
                 f"""{'#' * width}\n"""
-                f"""{str.center(width, ' ')}\n\n"""
+                f"""{iteration_title.center(width, ' ')}\n\n"""
                 f"""{'Computation:':>{pad}} {fps:.0f} steps/s (collection: {locs[
                     'collection_time']:.3f}s, learning {locs['learn_time']:.3f}s)\n"""
                 f"""{'Mean action noise std:':>{pad}} {mean_std.item():.2f}\n"""
@@ -307,7 +304,7 @@ class OnPolicyRunner:
         else:
             log_string = (
                 f"""{'#' * width}\n"""
-                f"""{str.center(width, ' ')}\n\n"""
+                f"""{iteration_title.center(width, ' ')}\n\n"""
                 f"""{'Computation:':>{pad}} {fps:.0f} steps/s (collection: {locs[
                     'collection_time']:.3f}s, learning {locs['learn_time']:.3f}s)\n"""
                 f"""{'Mean action noise std:':>{pad}} {mean_std.item():.2f}\n"""
@@ -351,12 +348,8 @@ class OnPolicyRunner:
         # save model
         torch.save(saved_dict, path)
 
-        # upload model to external logging service
-        if self.logger_type in ["neptune", "wandb"] and not self.disable_logs:
-            self.writer.save_model(path, self.current_learning_iteration)
-
     def load(self, path: str, load_optimizer: bool = True):
-        loaded_dict = torch.load(path, weights_only=False)
+        loaded_dict = torch.load(path, map_location=self.device, weights_only=False)
         # -- Load model
         resumed_training = self.alg.policy.load_state_dict(loaded_dict["model_state_dict"])
         # -- Load RND model if used
@@ -470,65 +463,33 @@ class OnPolicyRunner:
         # set device to the local rank
         torch.cuda.set_device(self.gpu_local_rank)
 
-    def log_info_block(self, infos, prefix, writer, device, it, pad):
-        log_string = ""
-        if infos:
-            # 중첩된 딕셔너리를 평면화하는 함수
-            def flatten_dict(d, parent_key='', sep='/'):
-                items = []
-                if isinstance(d, dict):
-                    for k, v in d.items():
-                        new_key = f"{parent_key}{sep}{k}" if parent_key else k
-                        if isinstance(v, dict):
-                            items.extend(flatten_dict(v, new_key, sep=sep).items())
-                        else:
-                            items.append((new_key, v))
-                    return dict(items)
-                else:
-                    # 딕셔너리가 아닌 경우 그대로 반환
-                    return {parent_key: d} if parent_key else {}
-            
-            # 모든 정보를 평면화
-            flattened_infos = []
-            for info in infos:
-                if isinstance(info, dict):
-                    flattened_infos.append(flatten_dict(info))
-                else:
-                    # info가 딕셔너리가 아닌 경우 건너뛰기
-                    continue
-            
-            if not flattened_infos:
-                return log_string
-                
-            keys = set().union(*[info.keys() for info in flattened_infos])
-            for key in keys:
-                infotensor = torch.tensor([], device=device)
-                for info in flattened_infos:
-                    if key not in info:
-                        continue
-                    val = info[key]
-                    # 숫자형 데이터만 처리
-                    if isinstance(val, (int, float)):
-                        if not isinstance(val, torch.Tensor):
-                            val = torch.Tensor([val])
-                        if len(val.shape) == 0:
-                            val = val.unsqueeze(0)
-                        infotensor = torch.cat((infotensor, val.to(device)))
-                    elif isinstance(val, torch.Tensor) and val.numel() > 0:
-                        # 텐서인 경우 평면화
-                        val_flat = val.flatten()
-                        if val_flat.numel() == 1:
-                            infotensor = torch.cat((infotensor, val_flat.to(device)))
-                        else:
-                            # 다중 값을 가진 텐서는 평균값 사용
-                            mean_val = torch.mean(val_flat).unsqueeze(0)
-                            infotensor = torch.cat((infotensor, mean_val.to(device)))
-                    # 문자열이나 다른 타입은 건너뛰기
-                
-                if infotensor.numel() == 0:
-                    continue
-                value = torch.mean(infotensor)
-                writer.add_scalar(f"{prefix}/{key}", value, it)
-                log_string += f"""{f'Mean {prefix} {key}:':>{pad}} {value:.4f}\n"""
-        return log_string
+    @staticmethod
+    def log_info_block(infos, prefix, writer, device, it, pad):
+        """Write each nested metric once, averaging samples across reset steps."""
+        samples = {}
 
+        def collect(info, path=""):
+            for name, value in info.items():
+                key = f"{path}/{name}" if path else name
+                if isinstance(value, dict):
+                    collect(value, key)
+                elif isinstance(value, (int, float, torch.Tensor)):
+                    tensor = torch.as_tensor(value, dtype=torch.float32, device=device).detach()
+                    if tensor.numel():
+                        samples.setdefault(key, []).append(tensor.mean())
+
+        for info in infos:
+            if isinstance(info, dict):
+                collect(info)
+        lines = []
+        for key in sorted(samples):
+            value = torch.stack(samples[key]).mean().item()
+            writer.add_scalar(f"{prefix}/{key}", value, it)
+            lines.append(f"{f'Mean {prefix} {key}:':>{pad}} {value:.4f}\n")
+        return "".join(lines)
+
+    def close(self):
+        """Flush and close the TensorBoard writer."""
+        if self.writer is not None:
+            self.writer.close()
+            self.writer = None

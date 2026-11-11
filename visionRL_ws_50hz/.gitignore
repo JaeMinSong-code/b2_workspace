@@ -60,6 +60,8 @@ datasets
 
 # Tests
 tests/
+!scripts/tests/
+!scripts/tests/*.py
 
 # Docker history
 .isaac-lab-docker-history

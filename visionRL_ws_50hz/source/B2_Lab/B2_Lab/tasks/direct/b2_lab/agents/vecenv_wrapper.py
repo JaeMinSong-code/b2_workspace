@@ -1,35 +1,21 @@
 import gymnasium as gym
 import torch
 from rsl_rl.env import VecEnv
-from isaaclab.envs import DirectRLEnv, ManagerBasedRLEnv
+from isaaclab.envs import DirectRLEnv
 
 
 class RslRlVecEnvWrapper(VecEnv):
-    def __init__(self, env: ManagerBasedRLEnv | DirectRLEnv, clip_actions: float | None = None):
-        if not isinstance(env.unwrapped, ManagerBasedRLEnv) and not isinstance(env.unwrapped, DirectRLEnv):
-            raise ValueError(f"The environment must be inherited from ManagerBasedRLEnv or DirectRLEnv. Environment type: {type(env)}")
+    def __init__(self, env: DirectRLEnv, clip_actions: float | None = None):
+        if not isinstance(env.unwrapped, DirectRLEnv):
+            raise ValueError(f"Expected a direct environment, received {type(env)}")
         self.env = env
         self.clip_actions = clip_actions
         self.num_envs = self.unwrapped.num_envs
         self.device = self.unwrapped.device
         self.max_episode_length = self.unwrapped.max_episode_length
-        if hasattr(self.unwrapped, "action_manager"):
-            self.num_actions = self.unwrapped.action_manager.total_action_dim
-        else:
-            self.num_actions = gym.spaces.flatdim(self.unwrapped.single_action_space)
-        if hasattr(self.unwrapped, "observation_manager"):
-            self.num_obs = self.unwrapped.observation_manager.group_obs_dim["policy"][0]
-        else:
-            self.num_obs = gym.spaces.flatdim(self.unwrapped.single_observation_space["policy"])
-        if (
-            hasattr(self.unwrapped, "observation_manager")
-            and "critic" in self.unwrapped.observation_manager.group_obs_dim
-        ):
-            self.num_privileged_obs = self.unwrapped.observation_manager.group_obs_dim["critic"][0]
-        elif hasattr(self.unwrapped, "num_states") and "critic" in self.unwrapped.single_observation_space:
-            self.num_privileged_obs = gym.spaces.flatdim(self.unwrapped.single_observation_space["critic"])
-        else:
-            self.num_privileged_obs = 0
+        self.num_actions = gym.spaces.flatdim(self.unwrapped.single_action_space)
+        self.num_obs = gym.spaces.flatdim(self.unwrapped.single_observation_space["policy"])
+        self.num_privileged_obs = self.num_obs  # symmetric parkour critic
         self._modify_action_space()
         self.env.reset()
 
@@ -54,10 +40,7 @@ class RslRlVecEnvWrapper(VecEnv):
         return self.env.unwrapped
 
     def get_observations(self):
-        if hasattr(self.unwrapped, "observation_manager"):
-            obs_dict = self.unwrapped.observation_manager.compute()
-        else:
-            obs_dict = self.unwrapped._get_observations()
+        obs_dict = self.unwrapped._get_observations()
         return obs_dict["policy"], {"observations": obs_dict}
 
     @property
@@ -78,13 +61,13 @@ class RslRlVecEnvWrapper(VecEnv):
     def step(self, actions):
         if self.clip_actions is not None:
             actions = torch.clamp(actions, -self.clip_actions, self.clip_actions)
-        obs_dict, rew, cost, terminated, truncated, extras = self.env.step(actions)
+        obs_dict, rew, terminated, truncated, extras = self.env.step(actions)
         dones = (terminated | truncated).to(dtype=torch.long)
         obs = obs_dict["policy"]
         extras["observations"] = obs_dict
         if not self.unwrapped.cfg.is_finite_horizon:
             extras["time_outs"] = truncated
-        return obs, rew, cost, dones, extras
+        return obs, rew, dones, extras
 
     def close(self):
         return self.env.close()
@@ -98,34 +81,3 @@ class RslRlVecEnvWrapper(VecEnv):
         self.env.unwrapped.action_space = gym.vector.utils.batch_space(
             self.env.unwrapped.single_action_space, self.num_envs
         )
-
-        # store information required by wrapper
-        self.num_envs = self.unwrapped.num_envs
-        self.device = self.unwrapped.device
-        self.max_episode_length = self.unwrapped.max_episode_length
-
-        # obtain dimensions of the environment
-        if hasattr(self.unwrapped, "action_manager"):
-            self.num_actions = self.unwrapped.action_manager.total_action_dim
-        else:
-            self.num_actions = gym.spaces.flatdim(self.unwrapped.single_action_space)
-        if hasattr(self.unwrapped, "observation_manager"):
-            self.num_obs = self.unwrapped.observation_manager.group_obs_dim["policy"][0]
-        else:
-            self.num_obs = gym.spaces.flatdim(self.unwrapped.single_observation_space["policy"])
-        # -- privileged observations
-        if (
-            hasattr(self.unwrapped, "observation_manager")
-            and "critic" in self.unwrapped.observation_manager.group_obs_dim
-        ):
-            self.num_privileged_obs = self.unwrapped.observation_manager.group_obs_dim["critic"][0]
-        elif hasattr(self.unwrapped, "num_states") and "critic" in self.unwrapped.single_observation_space:
-            self.num_privileged_obs = gym.spaces.flatdim(self.unwrapped.single_observation_space["critic"])
-        else:
-            self.num_privileged_obs = 0
-
-        # # modify the action space to the clip range
-        # self._modify_action_space()
-
-        # reset at the start since the RSL-RL runner does not call reset
-        self.env.reset()

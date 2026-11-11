@@ -136,6 +136,13 @@ class B2quadCost:
         cost = (desired * (1.0 - actual) + (1.0 - desired) * actual).sum(dim=1) / 4.0
         return cost
 
+    def _cost_c5gait_pattern_foot_residual(self):
+        # Reward posture state is refreshed before compute_cost each policy step.
+        height_difference = self.env.reward_container.foot_residual_orientation.height_difference
+        d = (height_difference - self.env.cfg.rewards.foot_residual_orientation_deadband).clamp_min(0.0)
+        attenuation = torch.exp(-(d / self.env.cfg.costs.gait_foot_residual_sigma).square())
+        return self._cost_c5gait_pattern() * attenuation
+
     def _cost_torque_limit(self):
         torque_limit = 90.0
 
