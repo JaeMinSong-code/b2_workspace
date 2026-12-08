@@ -18,7 +18,7 @@ import numpy as np
 import torch
 import yaml
 
-from policy_io import ElevationInference, observation_dim
+from policy_io import ConstraintInference, ElevationInference, observation_dim
 
 
 # Isaac articulation order of b2_flatten.usd (type-major); play.py asserts this
@@ -107,7 +107,8 @@ def deployment_contract(env, policy, source):
         "schema_version": 1,
         "source": dict(source, exported_at_utc=datetime.now(timezone.utc).isoformat()),
         "model": {"file": "policy.onnx", "inputs": ["observations"], "outputs": ["actions"],
-                  "latent": "privileged latent is estimated from proprio_history inside the model"},
+                  "latent": ("velocity and latent estimated from proprio_history" if isinstance(policy, ConstraintInference)
+                             else "privileged latent is estimated from proprio_history inside the model")},
         "control": {"policy_dt": physics_dt * decimation, "physics_dt": physics_dt, "decimation": decimation},
         "observation": {
             "dim": size,
@@ -125,7 +126,7 @@ def deployment_contract(env, policy, source):
                  "note": "[FL, FR, RL, RR], see the gait section"},
                 height_scan_contract(env, scan_off, policy.num_scan),
                 {"name": "base_linear_velocity", "offset": vel_off, "size": policy.num_priv, "scale": 2.0,
-                 "frame": "body", "source": "state estimator"},
+                 "frame": "body", "source": "ignored; fill zeros" if isinstance(policy, ConstraintInference) else "state estimator"},
                 {"name": "privileged", "offset": priv_off, "size": policy.num_priv_latent, "fill": 0.0,
                  "note": "ignored by the exported model"},
                 {"name": "proprio_history", "offset": hist_off, "size": policy.num_hist * p,
@@ -172,7 +173,7 @@ def export_deploy_bundle(policy, output_dir, env_yaml, *, checkpoint=None, golde
     contract = deployment_contract(env, policy, {"checkpoint": str(checkpoint or ""), "env_yaml": str(env_yaml)})
 
     size = observation_dim(policy)
-    model = ElevationInference(policy).eval()
+    model = policy if isinstance(policy, ConstraintInference) else ElevationInference(policy).eval()
     example = torch.zeros(1, size)
     with torch.inference_mode():
         torch.jit.trace(model, example).save(str(output_dir / "policy.pt"))

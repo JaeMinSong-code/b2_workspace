@@ -29,15 +29,15 @@ for pkg in isaaclab isaaclab_assets isaaclab_contrib isaaclab_rl isaaclab_tasks;
     pip install -e "$ISAACLAB_DIR/source/$pkg"
 done
 
-# 3. This workspace. The local rsl_rl 2.3.3 replaces the rsl-rl-lib pulled in by isaaclab_rl.
-pip install -e "$WORKSPACE/source/rsl_rl_2.3.3"
+# 3. The scripts select this local constraint fork ahead of other installed rsl_rl versions.
+pip install -e "$WORKSPACE/source/rsl_rl_constraints"
 pip install -e "$WORKSPACE/source/b2_elevation"
 # tensordict: imported by isaaclab_rl.rsl_rl. Keep it pinned; newer releases pull in a newer torch.
 pip install onnxruntime matplotlib tensorboard "tensordict==0.11.0" "torch==2.7.0"
 
 python - <<'PY'
 import importlib.metadata as md
-for name in ("isaacsim", "isaaclab", "torch", "rsl-rl-lib", "b2_elevation", "onnxruntime"):
+for name in ("isaacsim", "isaaclab", "torch", "rsl_rl", "b2_elevation", "onnxruntime"):
     print(f"{name:14s} {md.version(name)}")
 PY
 echo "Done. Use it with:  conda activate $ENV_NAME"

@@ -1,5 +1,8 @@
 # Deploy handoff: elevation-map RL 정책을 b2_deploy_ws에 올리기
 
+이 문서의 19,200 체크포인트는 기존 PPO 번들입니다. 새 constraint PPO 번들도 관측 762개와 관절 출력 12개를 사용합니다. 새 모델은 proprio 이력에서 몸통 선속도를 자체 추정하므로 선속도 3칸은 0으로 채울 수 있습니다. 각 번들의 `params/env.yaml`에 해당 모델의 입력 계약이 들어 있습니다.
+
+
 작성 2026-12-06. 대상: `~/ros2_ws/src/b2_deploy_ws`에 이 정책의 실행 경로를 추가하는 사람(또는 세션).
 기존 `vision_rl`(depth) 경로와 같은 자리에 handler 하나를 더 넣는 작업이다.
 

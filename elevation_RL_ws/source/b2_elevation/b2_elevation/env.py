@@ -13,6 +13,7 @@ from isaaclab.envs.common import VecEnvStepReturn
 from isaaclab.sensors import ContactSensor, RayCaster
 from isaaclab.utils.math import euler_xyz_from_quat, quat_from_euler_xyz
 
+from .constraints import Constraints
 from .env_cfg import B2ElevationEnvCfg
 from .landing import LandingReward
 from .rewards import Rewards
@@ -33,6 +34,7 @@ class B2ElevationEnv(DirectRLEnv):
         super().__init__(cfg, render_mode, **kwargs)
         self.dt = self.cfg.sim.dt * self.cfg.decimation  # control period
         self._init_buffers()
+        self.constraints = Constraints(self)
         self._prepare_rewards()
         self._reset_idx(torch.arange(self.num_envs, device=self.device))
         self.scene.write_data_to_sim()
@@ -188,6 +190,7 @@ class B2ElevationEnv(DirectRLEnv):
         self.reset_terminated[:], self.reset_time_outs[:] = self._get_dones()
         self.reset_buf = self.reset_terminated | self.reset_time_outs
         self._compute_reward()
+        self.extras["costs"] = self.constraints.compute()
 
         reset_env_ids = self.reset_buf.nonzero(as_tuple=False).squeeze(-1)
         if len(reset_env_ids) > 0:
@@ -342,19 +345,15 @@ class B2ElevationEnv(DirectRLEnv):
     def _compute_reward(self):
         positive = torch.zeros_like(self.rew_buf)
         negative = torch.zeros_like(self.rew_buf)
-        joint_limits = torch.zeros_like(self.rew_buf)
         for name, reward_fn in self.reward_functions.items():
             reward = reward_fn() * self.reward_scales[name]
-            if name in ("dof_vel_limits", "dof_pos_limits"):
-                joint_limits.add_(reward)
-            elif self.reward_scales[name] > 0:
+            if self.reward_scales[name] > 0:
                 positive.add_(reward)
             else:
                 negative.add_(reward)
             self.episode_sums[name] += reward
         sigma = self.cfg.rewards.sigma_rew_neg
         self.rew_buf = positive + negative if sigma is None else positive * torch.exp(negative / sigma)
-        self.rew_buf += joint_limits
         self.episode_sums["total"] += self.rew_buf
 
     # ------------------------------------------------------------------ reset
@@ -411,6 +410,7 @@ class B2ElevationEnv(DirectRLEnv):
         self._out_of_bounds[env_ids] = False
         for total in self.episode_sums.values():
             total[env_ids] = 0.0
+        self.constraints.height_difference[env_ids] = 0.0
         self._gait_phase[env_ids] = 0.0
         self._stand_latch[env_ids] = False
         self._lin_vel_bias[env_ids] = uniform(-1.0, 1.0, (len(env_ids), 3), self.device) * self.cfg.noise.lin_vel_bias

@@ -13,7 +13,7 @@ EXPERIMENT = "b2_elevation"
 
 # Always use this workspace's environment and PPO sources, whatever is installed.
 sys.path.insert(0, str(WORKSPACE / "source" / "b2_elevation"))
-sys.path.insert(0, str(WORKSPACE / "source" / "rsl_rl_2.3.3"))
+sys.path.insert(0, str(WORKSPACE / "source" / "rsl_rl_constraints"))
 
 
 def add_run_args(parser, *, training=False):
@@ -142,7 +142,7 @@ def save_run_config(log_dir, env_cfg, agent_cfg, args):
     params.mkdir(parents=True, exist_ok=True)
     env = class_to_dict(env_cfg)
     # Plain nested classes are skipped by class_to_dict; record them explicitly.
-    for name in ("commands", "gait", "rewards", "noise", "scan"):
+    for name in ("commands", "gait", "constraints", "rewards", "noise", "scan"):
         env[name] = plain(getattr(type(env_cfg), name))
     dump_yaml(str(params / "env.yaml"), env)
     dump_yaml(str(params / "agent.yaml"), agent_cfg)

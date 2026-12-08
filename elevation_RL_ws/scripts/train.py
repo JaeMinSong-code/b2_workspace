@@ -21,7 +21,7 @@ import gymnasium as gym
 from rsl_rl.runners import OnPolicyRunner
 from b2_elevation.agent_cfg import B2ElevationPPORunnerCfg
 from b2_elevation.env_cfg import B2ElevationEnvCfg
-from b2_elevation.vecenv_wrapper import RslRlVecEnvWrapper
+from b2_elevation.vecenv_wrapper import ConstraintTrainingWrapper
 
 
 def main():
@@ -33,7 +33,7 @@ def main():
     log_dir = common.new_run_dir(agent_cfg.experiment_name, args_cli.run_name)
     common.save_run_config(log_dir, env_cfg, agent_cfg, args_cli)
     print(f"[INFO] Training output: {log_dir}", flush=True)
-    env = RslRlVecEnvWrapper(gym.make(common.TASK, cfg=env_cfg), clip_actions=agent_cfg.clip_actions)
+    env = ConstraintTrainingWrapper(gym.make(common.TASK, cfg=env_cfg), clip_actions=agent_cfg.clip_actions)
     runner = OnPolicyRunner(env, agent_cfg.to_dict(), log_dir=str(log_dir), device=agent_cfg.device)
     try:
         if checkpoint is not None:
@@ -41,7 +41,8 @@ def main():
             runner.load(str(checkpoint))
         runner.learn(num_learning_iterations=agent_cfg.max_iterations, init_at_random_ep_len=True)
     finally:
-        runner.close()
+        if runner.writer is not None:
+            runner.writer.close()
         env.close()
 
 

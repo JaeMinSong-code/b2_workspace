@@ -6,23 +6,6 @@ import torch
 class Rewards:
     def __init__(self, env):
         self.env = env
-        # Joint limit barriers. Speed: from `joint_vel_barrier_start` to the actuator's velocity
-        # limit (also the simulator's hard cap). Position: the last `joint_pos_barrier_margin`
-        # radians before each hard limit.
-        robot, cfg = env._robot, env.cfg.rewards
-        self._vel_start = torch.zeros(len(robot.joint_names), device=env.device)
-        self._vel_limit = torch.zeros_like(self._vel_start)
-        for pattern, value in cfg.joint_vel_barrier_start.items():
-            self._vel_start[robot.find_joints(pattern)[0]] = value
-        for actuator in robot.actuators.values():
-            self._vel_limit[actuator.joint_indices] = actuator.velocity_limit[0]
-        if (self._vel_start <= 0).any() or (self._vel_limit <= self._vel_start).any():
-            raise ValueError("joint_vel_barrier_start must cover every joint and stay below the actuator velocity limits")
-
-    def _barrier(self, value, start, limit):
-        """0 up to `start`, then rising ever more steeply to 1 at `limit`, and 1 beyond it."""
-        progress = ((value - start) / (limit - start)).clamp(0.0, 1.0)
-        return progress.pow(self.env.cfg.rewards.joint_barrier_power)
 
     # ---- command tracking ---------------------------------------------------
     def _reward_tracking_lin_vel(self):
@@ -68,19 +51,6 @@ class Rewards:
     def _reward_dof_vel(self):
         return torch.sum(torch.square(self.env._robot.data.joint_vel), dim=1)
 
-    # Joint limits as barriers (stand-in for the RL_ws_50hz constraints c3 / c2). General slowness
-    # is dof_vel's job; these are exactly 0 in the normal range, get steeper the closer the joint is
-    # to its limit and stop at 1 per joint. Each contributes directly to the final reward.
-    def _reward_dof_vel_limits(self):
-        speed = self.env._robot.data.joint_vel.abs()
-        return torch.sum(self._barrier(speed, self._vel_start, self._vel_limit), dim=1)
-
-    def _reward_dof_pos_limits(self):
-        data, margin = self.env._robot.data, self.env.cfg.rewards.joint_pos_barrier_margin
-        lower, upper = data.joint_pos_limits[..., 0], data.joint_pos_limits[..., 1]
-        low = self._barrier(-data.joint_pos, -(lower + margin), -lower)
-        high = self._barrier(data.joint_pos, upper - margin, upper)
-        return torch.sum(low + high, dim=1)
 
     def _reward_action_rate(self):
         return torch.sum(torch.square(self.env.last_actions - self.env._actions), dim=1)
@@ -147,33 +117,6 @@ class Rewards:
         valid = (self.env.episode_length_buf > 1) & ~self.env.reset_buf.bool()
         return (cost.mean(dim=1) + 0.5 * cost.amax(dim=1)) * valid
 
-    # ---- gait pattern -------------------------------------------------------
-    # Contact tracking as in Walk These Ways (go1_gym corl_rewards.py), returned as
-    # positive penalties in 0..1 and weighted negatively.
-    def _reward_tracking_contacts_shaped_force(self):
-        # Foot force while the reference gait says swing.
-        force = torch.norm(self.env.foot_force, dim=-1)                     # [N, 4]
-        swing = 1.0 - self.env.desired_contact_states
-        return torch.mean(swing * (1.0 - torch.exp(-force.square() / self.env.cfg.gait.force_sigma)), dim=1)
-
-    def _reward_tracking_contacts_shaped_vel(self):
-        # Foot speed while the reference gait says stance.
-        speed = torch.norm(self.env._robot.data.body_lin_vel_w[:, self.env._feet_ids], dim=-1)
-        stance = self.env.desired_contact_states
-        return torch.mean(stance * (1.0 - torch.exp(-speed.square() / self.env.cfg.gait.vel_sigma)), dim=1)
-
-    # Foot height: RL_ws_50hz constraint c4 (lower bound only) as a reward.
-    def _reward_foot_clearance(self):
-        # Lower bound on foot height over the central 70% of swing: the required clearance
-        # rises linearly to `swing_height` at mid swing. Returns the squared shortfall [m^2],
-        # the same unit as WTW's feet_clearance_cmd_linear.
-        cfg = self.env.cfg.gait
-        swing_mid = (cfg.stance_fraction + 1.0) / 2.0
-        active_half = 0.7 * (1.0 - cfg.stance_fraction) / 2.0
-        required = cfg.swing_height * (1.0 - (self.env.foot_phase - swing_mid).abs() / active_half).clamp(min=0.0)
-        foot_pos = self.env._robot.data.body_pos_w[:, self.env._feet_ids]
-        clearance = foot_pos[..., 2] - cfg.foot_radius - self.env._terrain_map.cell_height(foot_pos[..., :2])
-        return torch.sum((required - clearance).clamp(min=0.0).square(), dim=1)
 
     def _reward_tread_landing(self):
         if self.env._landing is None:

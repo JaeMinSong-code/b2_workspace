@@ -81,3 +81,33 @@ class RslRlVecEnvWrapper(VecEnv):
         self.env.unwrapped.action_space = gym.vector.utils.batch_space(
             self.env.unwrapped.single_action_space, self.num_envs
         )
+
+
+class ConstraintTrainingWrapper(RslRlVecEnvWrapper):
+    """Translate the flat deployment observation to the history PPO feed dictionary."""
+
+    def _training_inputs(self, obs):
+        policy, critic = obs["policy"], obs["critic_obs"]
+        history = policy[:, 272:]
+        return {
+            "policy": policy,
+            "critic_obs": critic,
+            "prop_obs": policy[:, :236],           # current proprio + noisy elevation scan
+            "prop_obs_clean": critic[:, :236],     # next-frame target (unused by history PPO)
+            "prop_obs_history": history,           # ten proprio frames only
+            "velocity_estimator_obs": history,
+            "velocity_estimator_target": self.unwrapped._robot.data.root_lin_vel_b,
+            "priv_obs": history,
+            "priv_obs_target": critic[:, 239:272],
+            "height_obs": critic[:, 49:236],       # clean reconstruction target
+        }
+
+    def get_observations(self):
+        policy, extras = super().get_observations()
+        extras["observations"] = self._training_inputs(extras["observations"])
+        return policy, extras
+
+    def step(self, actions):
+        obs, reward, dones, extras = super().step(actions)
+        extras["observations"] = self._training_inputs(extras["observations"])
+        return obs, reward, extras["costs"], dones, extras

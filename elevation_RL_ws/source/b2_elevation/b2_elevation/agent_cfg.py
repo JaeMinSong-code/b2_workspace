@@ -1,48 +1,51 @@
-"""PPO and policy settings for B2 elevation-map locomotion."""
-
 from isaaclab.utils import configclass
-from isaaclab_rl.rsl_rl import RslRlOnPolicyRunnerCfg, RslRlPpoAlgorithmCfg
+
+from isaaclab_rl.rsl_rl import RslRlOnPolicyRunnerCfg, RslRlPpoActorCriticCfg, RslRlPpoAlgorithmCfg
 
 
 @configclass
-class ElevationActorCriticCfg:
-    """Policy cfg consumed by rsl_rl_2.3.3 OnPolicyRunner -> ActorCriticElevation."""
-
-    class_name: str = "ActorCriticElevation"
-    init_noise_std: float = 1.0
-    noise_std_type: str = "scalar"
-    actor_hidden_dims: list = [512, 256, 128]
-    critic_hidden_dims: list = [512, 256, 128]
-    activation: str = "elu"
-    # observation layout (must match B2ElevationEnvCfg / env._get_observations)
-    num_prop: int = 49
-    num_scan: int = 187
-    num_priv: int = 3
-    num_priv_latent: int = 33
-    num_hist: int = 10
-    # encoder dims
-    scan_encoder_dims: list = [128, 64, 32]
-    priv_encoder_dims: list = [64, 20]
+class HistoryEncoderPPOCfg(RslRlPpoAlgorithmCfg):
+    height_loss_coef: float = 0.5  # 0 disables scan reconstruction (PPO-only ablation)
 
 
 @configclass
 class B2ElevationPPORunnerCfg(RslRlOnPolicyRunnerCfg):
 
     experiment_name: str = "b2_elevation"
-    num_steps_per_env: int = 24
+    num_steps_per_env: int = 24   # 50Hz policy: 24 step = 0.48s (기존 48@100Hz와 동일 시간 horizon)
     max_iterations: int = 100000
-    save_interval: int = 100
-    log_interval: int = 10
+    save_interval: int = 50
     empirical_normalization: bool = False
+    log_interval: int = 10
     clip_actions: float = 10.0
+    history_length: int = 10
+    policy_architecture: str = "history_encoder"
+    cenet_latent_dim: int = 16
 
-    policy = ElevationActorCriticCfg()
+    policy = RslRlPpoActorCriticCfg(
+        init_noise_std=1.0,
+        actor_hidden_dims=[512, 256, 128],
+        critic_hidden_dims=[512, 256, 128],
+        activation="elu",
+    )
 
-    algorithm = RslRlPpoAlgorithmCfg(
+    aux_network = dict(
+        class_name='AuxiliaryNetworks',
+        velocity_estimator_hidden_dims=[128, 128],
+        privileged_encoder_hidden_dims=[128, 64],
+        height_encoder_hidden_dims=[80, 60],
+        height_decoder_hidden_dims=[64, 128],
+        velocity_estimator_output_dim=3,
+        priv_encoder_output_dim=32,
+        height_encoder_output_dim=96,
+        activation='elu'
+    )
+
+    algorithm = HistoryEncoderPPOCfg(
         value_loss_coef=1.0,
         use_clipped_value_loss=True,
         clip_param=0.2,
-        entropy_coef=0.01,
+        entropy_coef=0.005,
         num_learning_epochs=5,
         num_mini_batches=4,
         learning_rate=1.0e-3,

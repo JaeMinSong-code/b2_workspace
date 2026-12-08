@@ -174,6 +174,15 @@ class B2ElevationEnvCfg(DirectRLEnvCfg):
         resampling_time = 10.0    # s
         zero_command_probability = 0.05
 
+    class constraints:
+        # Undiscounted per-step budgets in the same order as the cost critic outputs.
+        budgets = {"joint_position": 0.01, "joint_velocity": 0.01, "clearance": 0.01, "gait_pattern": 0.15}
+        speed_start = {".*_hip_joint": 10.0, ".*_thigh_joint": 17.0, ".*_calf_joint": 10.0}
+        contact_force_z = 1.0
+        support_deadband = 0.02
+        support_sigma = 0.07
+        support_recovery_tau = 0.10
+
     class gait:
         """Reference gait (Walk These Ways scheme, as in RL_ws_50hz): one clock per foot + desired contact pattern."""
         frequency_hz = 1.4
@@ -181,8 +190,6 @@ class B2ElevationEnvCfg(DirectRLEnvCfg):
         phase_offset = (0.0, 0.5, 0.5, 0.0)   # FL, FR, RL, RR (trot)
         kappa = 0.07                          # phase width of the stance <-> swing transition
         zero_command_threshold = 0.05         # all of |vx|, |vy|, |wz| below this: stand on four feet
-        force_sigma = 100.0                   # N^2, tracking_contacts_shaped_force (WTW value)
-        vel_sigma = 10.0                      # (m/s)^2, tracking_contacts_shaped_vel (WTW value)
         swing_height = 0.10                   # m, required clearance at mid swing
         foot_radius = 0.035                   # m, foot body centre to sole
 
@@ -211,17 +218,9 @@ class B2ElevationEnvCfg(DirectRLEnvCfg):
             # 접촉 (WTW: collision -5.0, feet_slip -0.04)
             collision = -5.0
             feet_slip = -0.04
-            # 보행 패턴 (WTW: contacts 4.0 / 4.0, feet_clearance_cmd_linear -30.0)
-            tracking_contacts_shaped_force = -4.0   # swing이어야 할 때 발에 걸린 힘, 0..1
-            tracking_contacts_shaped_vel = -4.0     # stance여야 할 때 발 속도, 0..1
-            foot_clearance = -30.0                  # swing 중 발 높이 부족분의 제곱합 [m^2]
             # WTW에 없는 항: 계단용
             hip_pos = -0.5
             dof_error = -0.04
-            # 관절 한계 장벽 (constraint RL 대용): 정상 범위 0, 한계에 가까울수록 급증, 관절당 최대 1.
-            # 계수 -10, 제어 주기 0.02 s에서 한 관절이 한계에 닿으면 최종 보상에서 0.2를 뺀다.
-            dof_vel_limits = -10.0
-            dof_pos_limits = -10.0
             low_foot_xy_speed = -1.0    # 지면 가까이에서 올라가는 중인 발의 수평 속도 [m/s] (이륙 때만)
             low_foot_down_speed = -1.0  # 지면 가까이에서 발이 내려오는 속도의 제곱 [m^2/s^2] (착지 충격)
             # feet_edge 는 뺌 (0 = 미사용): 단 폭 30 cm 의 1/3 이 페널티 구역이라 계단 위에 있는 것
@@ -229,8 +228,7 @@ class B2ElevationEnvCfg(DirectRLEnvCfg):
             feet_edge = 0.0
             tread_landing = 0.005  # maximum bonus per foot landing, before reward mixing
 
-        # Apply WTW exponential mixing to locomotion terms, then add the signed joint-limit
-        # terms. All terms include dt. None selects a plain sum of all terms.
+        # WTW mixing for locomotion rewards. Constraint costs travel separately.
         sigma_rew_neg = 0.02
 
         base_height_target = 0.55   # m, height at the default joint pose (same as RL_ws_50hz target_height)
@@ -246,13 +244,6 @@ class B2ElevationEnvCfg(DirectRLEnvCfg):
         # 하강 속도 비용이 1/e로 줄어드는 높이. RL_ws_50hz 는 0.01 인데, 1 m/s 로 내려오는 발은
         # 50 Hz 에서 한 스텝에 2 cm 를 지나므로 1 cm 폭이면 자주 건너뛴다.
         low_foot_down_sigma = 0.02
-
-        # 속도 장벽 시작점 [rad/s]. 끝점은 액추에이터 한계(= 시뮬 상한): hip 23 / thigh 23 / calf 14.
-        joint_vel_barrier_start = {".*_hip_joint": 20.0, ".*_thigh_joint": 20.0, ".*_calf_joint": 12.0}
-        joint_pos_barrier_margin = 0.15   # rad; 각도 한계 이만큼 앞에서 장벽 시작
-        # 패널티 = (시작~한계 사이 진행률 0..1) ^ power. 3 이면 중간에서 0.125, 한계에서 1.
-        # 키우면 벽이 한계 쪽으로 붙고, 계수(scales)를 키우면 벽이 시작점 쪽으로 당겨진다.
-        joint_barrier_power = 3.0
 
         tracking_sigma = 0.25  # exp(-error^2 / sigma) for both tracking terms
 

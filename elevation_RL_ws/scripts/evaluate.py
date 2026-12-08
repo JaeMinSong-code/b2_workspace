@@ -15,7 +15,7 @@ import common
 from isaaclab.app import AppLauncher
 
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-parser.add_argument("--modes", nargs="+", default=["history", "privileged"], choices=["history", "privileged"])
+parser.add_argument("--modes", nargs="+", default=None, choices=["history", "privileged"])
 parser.add_argument("--num_envs", type=int, default=200)
 parser.add_argument("--seconds", type=float, default=60.0, help="Simulated time per mode.")
 parser.add_argument("--only", nargs="*", default=None, help="Terrain type names to evaluate (default: all).")
@@ -35,7 +35,7 @@ import torch
 from b2_elevation.agent_cfg import B2ElevationPPORunnerCfg
 from b2_elevation.env_cfg import B2ElevationEnvCfg
 from b2_elevation.vecenv_wrapper import RslRlVecEnvWrapper
-from policy_io import load_policy
+from policy_io import ConstraintInference, load_policy
 
 
 def evaluate(env, policy, hist_encoding, steps):
@@ -76,11 +76,12 @@ def main():
     env_cfg.terrain_curriculum = False
     checkpoint = common.resolve_checkpoint(args_cli.checkpoint, args_cli.experiment_name, args_cli.load_run)
     policy = load_policy(checkpoint, env_cfg.sim.device)
+    modes = args_cli.modes or (["history"] if isinstance(policy, ConstraintInference) else ["history", "privileged"])
     env = RslRlVecEnvWrapper(gym.make(common.TASK, cfg=env_cfg), clip_actions=agent_cfg.clip_actions)
     steps = round(args_cli.seconds / env.unwrapped.step_dt)
     try:
         report = {}
-        for mode in args_cli.modes:
+        for mode in modes:
             # Whole loop in inference mode: env buffers touched by step() become inference tensors.
             with torch.inference_mode():
                 common.spread_over_terrain(env.unwrapped, args_cli.only, args_cli.level)
