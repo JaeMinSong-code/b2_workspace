@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "b2_elevation"
+version = "0.1.0"
+description = "Unitree B2 elevation-map locomotion environment for Isaac Lab"
+requires-python = ">=3.10"
+# Isaac Sim / Isaac Lab are installed separately (see setup_env.sh).
+dependencies = ["psutil", "trimesh"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["b2_elevation*"]

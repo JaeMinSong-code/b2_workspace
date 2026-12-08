@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Training / playback output
+logs/
+outputs/
+videos/
+*.tmp
+
+# Isaac Sim
+*.dmp
+.thumbs
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
